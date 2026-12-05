@@ -10,7 +10,7 @@ use nv_rm_abi::nv_rm_map;
 use nv_rm_core::conv::usize_from_u32;
 use nvrm_logic::mthd::class;
 use nvrm_logic::state::{
-    Domain, Inval, align_up_u32, buffer_domain, image_dim_for_target, recyclable_buffer_size,
+    Domain, Inval, buffer_domain, image_dim_for_target, recyclable_buffer_size,
 };
 use nvrm_sys::{
     NIL_IMAGE_DIM_2D, NIL_IMAGE_USAGE_2D_VIEW_BIT, NIL_IMAGE_USAGE_UNCOMPRESSED_BIT,
@@ -334,7 +334,7 @@ pub(crate) fn resource_create_modifier(
             ));
             return core::ptr::null_mut();
         }
-        res.stride = align_up_u32(format_stride(fmt, templ.width0), 128);
+        res.stride = format_stride(fmt, templ.width0).next_multiple_of(128);
         let size = u64::from(res.stride) * u64::from(nblocksy(fmt, templ.height0));
         let Some(bo) = bo_alloc(screen, size, Domain::Gart) else {
             return core::ptr::null_mut();
@@ -772,8 +772,8 @@ fn map_tiled_resource(
                 short_name(fmt)
             ));
         }
-        xfer.stride_z = align_up_u32(bw * 4, 64);
-        xfer.stride_s = align_up_u32(bw, 64);
+        xfer.stride_z = (bw * 4).next_multiple_of(64);
+        xfer.stride_s = bw.next_multiple_of(64);
         xfer.base.stride = format_stride(fmt, bw);
         xfer.base.layer_stride = usize_from_u32(xfer.base.stride) * usize_from_u32(bh);
         let z_sz = u32::try_from(u64::from(xfer.stride_z) * u64::from(bh) * u64::from(bd))
@@ -801,7 +801,7 @@ fn map_tiled_resource(
         return ptr;
     }
 
-    let st_stride = align_up_u32(format_stride(fmt, bw), 64);
+    let st_stride = format_stride(fmt, bw).next_multiple_of(64);
     let layer_stride = u64::from(st_stride) * u64::from(nblocksy(fmt, bh));
     let size = u32::try_from(layer_stride * u64::from(bd)).unwrap_or(u32::MAX);
     // SAFETY: `ctx.base.screen` is live.

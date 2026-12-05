@@ -20,6 +20,8 @@ use nv_rm_abi::{
     nv_rm_unmap,
 };
 use nv_rm_core::ByteSize;
+use nv_rm_core::conv::const_u32_from_u64;
+use nvkmd_rm_logic::info::BIND_ALIGN;
 use nvkmd_rm_logic::memory::{self, MemError, MemFlags, Placement, PteKind, Tiled, TiledError};
 use nvkmd_sys::{
     NVKMD_MEM_CAN_MAP, NVKMD_MEM_COHERENT, NVKMD_MEM_LOCAL, NVKMD_MEM_MAP_FIXED, NVKMD_MEM_SHARED,
@@ -50,9 +52,6 @@ static MEM_OPS: nvkmd_mem_ops = nvkmd_mem_ops {
     export_dma_buf: Some(mem_export),
     log_handle: Some(mem_log_handle),
 };
-
-/// The page size Mesa binds allocations of this backend in (`bind_align_B`).
-const BIND_ALIGN: u32 = 4096;
 
 // SAFETY: `#[repr(C)]` with its `nvkmd_mem` first; only this module hands out
 // bases with `MEM_OPS`, each inside a boxed `RmMem`.
@@ -355,7 +354,7 @@ fn finish(
         } => (flags.bits(), alignment, kind),
         Source::Import => (
             NVKMD_MEM_LOCAL | NVKMD_MEM_SHARED | NVKMD_MEM_CAN_MAP | NVKMD_MEM_COHERENT,
-            ByteSize::new(u64::from(BIND_ALIGN)),
+            BIND_ALIGN,
             PteKind::PITCH,
         ),
     };
@@ -368,7 +367,7 @@ fn finish(
             &raw const MEM_OPS,
             flags,
             size,
-            BIND_ALIGN,
+            const { const_u32_from_u64(BIND_ALIGN.get()) },
         );
     }
     // SAFETY: Mesa's VA entry on our live device; `mem.base.va` is writable.

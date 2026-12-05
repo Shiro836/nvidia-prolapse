@@ -8,7 +8,7 @@ use nv_rm_abi::{
     NvRmAllocation, NvRmMappingId, nv_rm_bind, nv_rm_export, nv_rm_free, nv_rm_import,
 };
 use nv_rm_core::conv::usize_from_u32;
-use nvrm_logic::state::align_up_u64;
+use nv_rm_core::units::{ByteSize, PAGE_SIZE};
 use nvrm_sys::{
     NIL_IMAGE_DIM_2D, NIL_IMAGE_USAGE_UNCOMPRESSED_BIT, NIL_MAX_DRM_FORMAT_MODS,
     PIPE_BIND_DISPLAY_TARGET, PIPE_BIND_RENDER_TARGET, PIPE_BIND_SCANOUT, PIPE_BIND_SHARED,
@@ -601,8 +601,19 @@ fn import_and_bind_dmabuf(
         return false;
     }
 
-    let align = u64::from(res.image.align_B).max(4096);
-    let size = align_up_u64(alloc.size, 4096);
+    let align = u64::from(res.image.align_B).max(PAGE_SIZE.get());
+    let Some(size) = ByteSize::new(alloc.size)
+        .checked_align_up(PAGE_SIZE)
+        .map(ByteSize::get)
+    else {
+        log_err(format_args!(
+            "resource_from_handle: dma-buf size {} B overflows page alignment",
+            alloc.size
+        ));
+        // SAFETY: freeing freshly imported allocation on validation error.
+        let _: i32 = unsafe { nv_rm_free(screen.rm, alloc.id) };
+        return false;
+    };
     let va = screen
         .va_heap
         .lock()

@@ -3,6 +3,7 @@
 //! driver constant-buffer diffing, and shader cache blob codec for `nvrm`.
 
 use nv_rm_core::conv::{const_u32_from_usize, usize_from_u32};
+use nv_rm_core::units::PAGE_SIZE;
 use nvrm_sys::{
     MESA_PRIM_TRIANGLE_STRIP_ADJACENCY, NIL_GOB_TYPE_BLACKWELL_Z24, NIL_GOB_TYPE_BLACKWELL8_BIT,
     NIL_GOB_TYPE_BLACKWELL16_BIT, NIL_GOB_TYPE_TURING_COLOR2_D, NIL_IMAGE_DIM_1D, NIL_IMAGE_DIM_2D,
@@ -321,30 +322,14 @@ pub const fn recyclable_buffer_size(raw_size: u64, usage: u32) -> u64 {
         size = size.next_power_of_two();
     }
     let min_one = if size == 0 { 1 } else { size };
-    align_up_u64(min_one, 4096)
-}
-
-/// Aligns `val` up to power-of-two `align`.
-#[inline]
-#[must_use]
-pub const fn align_up_u64(val: u64, align: u64) -> u64 {
-    debug_assert!(align.is_power_of_two());
-    (val + align - 1) & !(align - 1)
-}
-
-/// Aligns `val` up to power-of-two `align`.
-#[inline]
-#[must_use]
-pub const fn align_up_u32(val: u32, align: u32) -> u32 {
-    debug_assert!(align.is_power_of_two());
-    (val + align - 1) & !(align - 1)
+    min_one.next_multiple_of(PAGE_SIZE.get())
 }
 
 /// Constant-buffer selector size rounded to the hardware 256-byte granule and clamped to 64 KiB.
 #[inline]
 #[must_use]
 pub const fn cbuf_size(size_b: u32) -> u32 {
-    let aligned = align_up_u32(size_b, 256);
+    let aligned = size_b.next_multiple_of(256);
     if aligned == 0 {
         256
     } else if aligned > 65536 {
@@ -406,7 +391,7 @@ pub fn shader_upload_layout(
     };
     let code_offset = hdr_offset + hdr_size;
     let total_bytes = code_offset + code_size;
-    let heap_size = align_up_u64(u64::from(total_bytes), u64::from(SHADER_CODE_ALIGN));
+    let heap_size = u64::from(total_bytes).next_multiple_of(u64::from(SHADER_CODE_ALIGN));
     ShaderUploadLayout {
         hdr_size,
         hdr_offset,
@@ -437,15 +422,11 @@ pub fn slm_layout(
     mp_per_tpc: u8,
     tpc_count: u16,
 ) -> SlmLayout {
-    let per_warp = align_up_u64(
-        u64::from(bytes_per_lane) * 32 + u64::from(crs_per_warp),
-        0x200,
-    );
-    let per_tpc = align_up_u64(
-        per_warp * u64::from(max_warps_per_mp) * u64::from(mp_per_tpc),
-        0x8000,
-    );
-    let total_size = align_up_u64(per_tpc * u64::from(tpc_count), 0x20000);
+    let per_warp =
+        (u64::from(bytes_per_lane) * 32 + u64::from(crs_per_warp)).next_multiple_of(0x200);
+    let per_tpc =
+        (per_warp * u64::from(max_warps_per_mp) * u64::from(mp_per_tpc)).next_multiple_of(0x8000);
+    let total_size = (per_tpc * u64::from(tpc_count)).next_multiple_of(0x20000);
     SlmLayout {
         per_warp,
         per_tpc,
@@ -1593,7 +1574,7 @@ pub fn copy_buffer_dw(size_b: u64) -> u32 {
 #[inline]
 #[must_use]
 pub fn linear_2d_layout(width: u32, height: u32, bpp: u32) -> (u32, u64) {
-    let stride = align_up_u32(width * bpp, 256);
+    let stride = (width * bpp).next_multiple_of(256);
     let size = u64::from(stride) * u64::from(height);
     (stride, size)
 }

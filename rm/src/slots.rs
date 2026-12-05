@@ -22,7 +22,8 @@
 //! Allocation zeroes all 16 bytes before the slot is handed out.
 use crate::diag::diag;
 use crate::rm::{Error, Result, SyncError};
-use nv_rm_core::conv::{low_u32, u64_from_usize, usize_from_u32};
+use nv_rm_core::conv::{const_usize_from_u64, low_u32, u64_from_usize, usize_from_u32};
+use nv_rm_core::units::KIB;
 use std::sync::{
     Mutex, MutexGuard, OnceLock,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence},
@@ -30,7 +31,7 @@ use std::sync::{
 
 pub(crate) const SLOT_BYTES: usize = 16;
 /// One RM system-memory allocation per page; 4096 slots each.
-pub(crate) const PAGE_BYTES: usize = 64 * 1024;
+pub(crate) const PAGE_BYTES: usize = const_usize_from_u64(64 * KIB);
 pub(crate) const SLOTS_PER_PAGE: usize = PAGE_BYTES / SLOT_BYTES;
 /// 256 pages = 1M slots (16 MiB SYS). Exhaustion is a named error.
 pub(crate) const MAX_PAGES: usize = 256;

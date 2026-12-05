@@ -116,12 +116,7 @@ pub struct Placed {
     pub alignment: ByteSize,
 }
 
-/// The size of one pool block (`NVKMD_POOL_BLOCK_SIZE`, nvkmd.h:67).
-pub const POOL_BLOCK_SIZE: ByteSize = ByteSize::new(2 << 20);
-/// The big page size device memory is allocated in (64 KiB, as the stock
-/// driver requests BIG pages and NVK did up to Mesa 25.2,
-/// `nvk_device_memory.c` `NVKMD_MEM_LOCAL` -> 64 KiB).
-pub const BIG_PAGE: ByteSize = ByteSize::new(1 << 16);
+pub use nv_rm_core::units::{BIG_PAGE, POOL_BLOCK_SIZE};
 
 /// A request the RM backend does not serve.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -192,25 +187,19 @@ pub fn place(
     }
     if placed.placement == Placement::Vram {
         placed.alignment = placed.alignment.max(BIG_PAGE);
-        placed.size = round_up(size, BIG_PAGE).ok_or(MemError::SizeOverflow { size })?;
+        placed.size = size
+            .checked_align_up(BIG_PAGE)
+            .ok_or(MemError::SizeOverflow { size })?;
     }
     if kind == PteKind::PITCH
         && placed.placement == Placement::Vram
         && !flags.intersects(MemFlags::CAN_MAP.union(MemFlags::SHARED))
         && generic_kind.is(PteKind::GENERIC_TURING)
-        && placed.size.get().is_multiple_of(BIG_PAGE.get())
+        && placed.size.is_aligned_to(BIG_PAGE)
     {
         placed.placement = Placement::VramCompressible;
     }
     Ok(placed)
-}
-
-/// `size` rounded up to a multiple of the power of two `to`.
-fn round_up(size: ByteSize, to: ByteSize) -> Option<ByteSize> {
-    let mask = to.get() - 1;
-    size.get()
-        .checked_add(mask)
-        .map(|end| ByteSize::new(end & !mask))
 }
 
 /// How a tiled (DRM modifier) request is served.
@@ -267,9 +256,7 @@ pub fn tiled(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * KIB;
+    use nv_rm_core::units::{KIB, MIB};
     const TURING: GenericKind = GenericKind::new(0x06);
     const FERMI: GenericKind = GenericKind::new(0xfe);
 

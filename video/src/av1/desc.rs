@@ -174,21 +174,17 @@ pub struct FilterLayout {
     pub total: u64,
 }
 
-const fn align(v: u64, a: u64) -> u64 {
-    v.div_ceil(a) * a
-}
-
 pub fn filter_layout(w: u32, h: u32) -> FilterLayout {
     let (w, h) = (u64::from(w), u64::from(h));
-    let sbw = align(w, 64) / 64 + 2;
-    let sbh = align(h, 64) / 64 + 2;
-    let flt_vert = align(sbw * align(1920, 128), 256);
-    let cdef_vert = flt_vert + align(sbh * align(1536, 128), 256);
-    let hus_vert = cdef_vert + align(sbh * align(1792, 128), 256);
-    let lr_vert = hus_vert + 2 * align(sbh * align(12544, 128), 256);
-    let fgs_vert = lr_vert + align(sbh * align(1920, 128), 256);
-    let extra_4dc = fgs_vert + align(sbh * align(320, 128), 256);
-    let intra_top = extra_4dc + align(sbw * 640, 256);
+    let sbw = w.div_ceil(64) + 2;
+    let sbh = h.div_ceil(64) + 2;
+    let flt_vert = (sbw * 1920u64.next_multiple_of(128)).next_multiple_of(256);
+    let cdef_vert = flt_vert + (sbh * 1536u64.next_multiple_of(128)).next_multiple_of(256);
+    let hus_vert = cdef_vert + (sbh * 1792u64.next_multiple_of(128)).next_multiple_of(256);
+    let lr_vert = hus_vert + 2 * (sbh * 12544u64.next_multiple_of(128)).next_multiple_of(256);
+    let fgs_vert = lr_vert + (sbh * 1920u64.next_multiple_of(128)).next_multiple_of(256);
+    let extra_4dc = fgs_vert + (sbh * 320u64.next_multiple_of(128)).next_multiple_of(256);
+    let intra_top = extra_4dc + (sbw * 640).next_multiple_of(256);
     FilterLayout {
         flt_vert,
         cdef_vert,

@@ -6,7 +6,7 @@
 use crate::diag::diag;
 use crate::live_maps::{LiveMaps, MapId};
 use crate::{abi, compat::Compat, platform};
-use nv_rm_core::conv::{low_u32, u64_from_usize, usize_from_u32};
+use nv_rm_core::conv::{const_usize_from_u64, low_u32, u64_from_usize, usize_from_u32};
 use std::{
     cell::{Cell, RefCell},
     fs::{File, OpenOptions},
@@ -1175,7 +1175,7 @@ const fn non_compressible_attr2(
 }
 
 /// RM big page size used for compressible memory and big-page mappings.
-pub(crate) const BIG_PAGE: usize = 1 << 16;
+const BIG_PAGE: usize = const_usize_from_u64(nv_rm_core::units::BIG_PAGE.get());
 /// Page size of a physical allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PhysicalPages {
@@ -1195,7 +1195,8 @@ pub(crate) struct PoolBlockGrant {
     pub(crate) size: u64,
 }
 /// Size of one GPU-internal pool block (one 2 MiB huge page).
-pub(crate) const POOL_BLOCK_SIZE: usize = 2 << 20;
+pub(crate) const POOL_BLOCK_SIZE: usize =
+    const_usize_from_u64(nv_rm_core::units::POOL_BLOCK_SIZE.get());
 /// NVOS32 request of a GPU-internal pool block, field by field from public
 /// nvos.h; these are the values the proprietary driver (615.78.08) sends for
 /// the device memory that holds its command buffers' QMDs, kernel parameter

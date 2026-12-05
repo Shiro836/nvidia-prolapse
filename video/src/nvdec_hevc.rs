@@ -125,10 +125,6 @@ fn is_reference(nal_type: u8) -> bool {
     nal_type == NAL_TRAIL_R || is_idr(nal_type)
 }
 
-const fn round_up(v: u64, a: u64) -> u64 {
-    v.div_ceil(a) * a
-}
-
 /// MSB-first bit reader over an RBSP (H.265 7.2 `read_bits`, 9.2 Exp-Golomb).
 pub struct BitReader<'a> {
     data: &'a [u8],
@@ -1059,10 +1055,10 @@ impl Parser {
         let width = u64::from(sps.pic_width_in_luma_samples);
         let height = u64::from(sps.pic_height_in_luma_samples);
         ctx.col_mv_buffersize = fit(
-            round_up(width, 64) * round_up(height, 64) / 16 / 256,
+            width.next_multiple_of(64) * height.next_multiple_of(64) / 16 / 256,
             "colMvBuffersize",
         )?;
-        let stride: u32 = fit(round_up(width, 64), "framestride")?;
+        let stride: u32 = fit(width.next_multiple_of(64), "framestride")?;
         ctx.framestride = [stride, stride];
         ctx.sw_hdr_skip_length = fit(hdr.sw_skip_end - hdr.sw_skip_start, "sw_hdr_skip_length")?;
         ctx.num_bits_short_term_ref_pics_in_slice =
@@ -1090,7 +1086,7 @@ impl Parser {
             "num_short_term_ref_pic_sets",
         )?;
 
-        let luma_h_rounded = round_up(height, 64);
+        let luma_h_rounded = height.next_multiple_of(64);
         let offset_256 = |prev: u32, bytes_per_row: u64, name: &str| -> Result<u32> {
             fit(
                 ((u64::from(prev) << 8) + bytes_per_row * luma_h_rounded) >> 8,

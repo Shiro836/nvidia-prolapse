@@ -13,11 +13,12 @@ use nv_rm_abi::{
     nv_rm_free, nv_rm_map, nv_rm_poll, nv_rm_submit_waits, nv_rm_unmap, nv_rm_va_free, nv_rm_wait,
 };
 use nv_rm_core::conv::usize_from_u32;
+use nv_rm_core::units::{ByteSize, PAGE_SIZE};
 use nvrm_logic::emit::emit_copy_buffer;
 use nvrm_logic::push::SlicePush;
 use nvrm_logic::state::{
-    BO_CACHE_MAX_B, Domain, SHADER_ARENA_MAX_MEMS, SHADER_PREFETCH_PAD_B, align_up_u64,
-    copy_buffer_dw, shader_arena_chunk_size,
+    BO_CACHE_MAX_B, Domain, SHADER_ARENA_MAX_MEMS, SHADER_PREFETCH_PAD_B, copy_buffer_dw,
+    shader_arena_chunk_size,
 };
 use nvrm_sys::{
     nil_image, util_vma_heap, util_vma_heap_alloc, util_vma_heap_finish, util_vma_heap_free,
@@ -170,7 +171,9 @@ pub(crate) fn bo_alloc_va(
     domain: Domain,
     fixed_va: u64,
 ) -> Option<Bo> {
-    let size = align_up_u64(raw_size.max(1), 4096);
+    let size = ByteSize::new(raw_size.max(1))
+        .checked_align_up(PAGE_SIZE)?
+        .get();
     let placement = match domain {
         Domain::Gart => NV_RM_PLACEMENT_GART,
         Domain::Vram | Domain::VramMapped => NV_RM_PLACEMENT_VRAM,
@@ -258,8 +261,10 @@ pub(crate) fn bo_alloc(screen: &NvrmScreen, size: u64, domain: Domain) -> Option
 
 /// Allocates a block-linear tiled VRAM image BO bound with `image.pte_kind`.
 pub(crate) fn bo_alloc_image(screen: &NvrmScreen, image: &nil_image) -> Option<Bo> {
-    let align = u64::from(image.align_B).max(4096);
-    let size = align_up_u64(image.size_B.max(1), align);
+    let align = u64::from(image.align_B).max(PAGE_SIZE.get());
+    let size = ByteSize::new(image.size_B.max(1))
+        .checked_align_up(ByteSize::new(align))?
+        .get();
     let mut alloc = NvRmAllocation::default();
     // SAFETY: `screen.rm` is a live RM device.
     let status = unsafe {
@@ -442,7 +447,7 @@ pub(crate) fn shader_arena_grow_locked(screen: &NvrmScreen, arena: &mut ShaderAr
 pub(crate) fn shader_heap_write(screen: &NvrmScreen, dst_va: u64, data: &[u8]) {
     let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
     let push_dw = copy_buffer_dw(size);
-    let data_off = align_up_u64(u64::from(push_dw) * 4, 4096);
+    let data_off = (u64::from(push_dw) * 4).next_multiple_of(PAGE_SIZE.get());
     let Some(mut staging) = bo_alloc(screen, data_off + size, Domain::Gart) else {
         fatal(format_args!(
             "shader upload: {size} B GART staging allocation failed"

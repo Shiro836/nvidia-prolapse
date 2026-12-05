@@ -16,7 +16,7 @@ use crate::memory::PteKind;
 
 /// Granularity of VA binds (`nvkmd_pdev::bind_align_B`): the 4 KiB small page.
 /// Device memory is still allocated in 64 KiB pages ([`crate::memory::BIG_PAGE`]).
-pub const BIND_ALIGN: ByteSize = ByteSize::new(4096);
+pub const BIND_ALIGN: ByteSize = nv_rm_core::units::PAGE_SIZE;
 
 /// Size of `nv_device_info::device_name` (Mesa `nv_device_info.h:40`).
 pub const DEVICE_NAME_LEN: usize = 64;

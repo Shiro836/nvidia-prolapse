@@ -56,6 +56,19 @@ impl GpuVa {
 }
 integer_formatting!(GpuVa);
 
+/// 1 KiB in bytes.
+pub const KIB: u64 = 1024;
+/// 1 MiB in bytes.
+pub const MIB: u64 = 1024 * KIB;
+/// 1 GiB in bytes.
+pub const GIB: u64 = 1024 * MIB;
+/// Small CPU/GPU page size (4 KiB): RM default page size and VA bind granularity.
+pub const PAGE_SIZE: ByteSize = ByteSize::new(4 * KIB);
+/// RM big page size (64 KiB): device-local memory allocation and big-PTE granularity.
+pub const BIG_PAGE: ByteSize = ByteSize::new(64 * KIB);
+/// Size of one GPU-internal huge-page pool block (2 MiB).
+pub const POOL_BLOCK_SIZE: ByteSize = ByteSize::new(2 * MIB);
+
 /// A size in bytes of GPU-visible memory or of a GPU mapping (`NvU64` length fields of
 /// `nvos.h` NVOS32/NVOS46).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -70,6 +83,18 @@ impl ByteSize {
     /// The size as the `NvU64` an RM parameter block carries.
     pub const fn get(self) -> u64 {
         self.0
+    }
+    /// This size rounded up to the next multiple of `alignment`, or `None` if `alignment` is zero
+    /// or the result overflows `u64::MAX`.
+    pub const fn checked_align_up(self, alignment: Self) -> Option<Self> {
+        match self.0.checked_next_multiple_of(alignment.0) {
+            Some(aligned) => Some(Self(aligned)),
+            None => None,
+        }
+    }
+    /// Whether this size is a multiple of `alignment` bytes.
+    pub const fn is_aligned_to(self, alignment: Self) -> bool {
+        self.0.is_multiple_of(alignment.0)
     }
 }
 integer_formatting!(ByteSize);
@@ -163,5 +188,34 @@ mod tests {
             format!("{:#x} {}", ClassId::new(0xc96f), RmHandle::new(7)),
             "0xc96f 7"
         );
+    }
+    #[test]
+    fn size_constants_and_checked_alignment() {
+        assert_eq!(KIB, 1024);
+        assert_eq!(MIB, 1 << 20);
+        assert_eq!(GIB, 1 << 30);
+        assert_eq!(PAGE_SIZE, ByteSize::new(4096));
+        assert_eq!(BIG_PAGE, ByteSize::new(65536));
+        assert_eq!(POOL_BLOCK_SIZE, ByteSize::new(2 << 20));
+        assert_eq!(
+            ByteSize::new(0).checked_align_up(PAGE_SIZE),
+            Some(ByteSize::new(0))
+        );
+        assert_eq!(
+            ByteSize::new(1).checked_align_up(PAGE_SIZE),
+            Some(PAGE_SIZE)
+        );
+        assert_eq!(PAGE_SIZE.checked_align_up(PAGE_SIZE), Some(PAGE_SIZE));
+        assert_eq!(
+            ByteSize::new(64 * KIB + 1).checked_align_up(BIG_PAGE),
+            Some(ByteSize::new(128 * KIB))
+        );
+        assert_eq!(ByteSize::new(1).checked_align_up(ByteSize::new(0)), None);
+        assert_eq!(
+            ByteSize::new(u64::MAX - 10).checked_align_up(BIG_PAGE),
+            None
+        );
+        assert!(BIG_PAGE.is_aligned_to(PAGE_SIZE));
+        assert!(!ByteSize::new(4097).is_aligned_to(PAGE_SIZE));
     }
 }

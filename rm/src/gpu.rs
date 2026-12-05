@@ -13,6 +13,7 @@ use crate::{
     slots::{Slot, SlotPool},
 };
 use nv_rm_core::conv::{const_u32_from_usize, high_u32, low_u32, u64_from_usize, usize_from_u32};
+use nv_rm_core::units::{BIG_PAGE, POOL_BLOCK_SIZE};
 use std::{
     collections::VecDeque,
     os::fd::OwnedFd,
@@ -230,7 +231,6 @@ struct MappingPlan {
 /// Turing+ PTE kinds (public tu102/gb202 dev_mmu.h).
 const KIND_GENERIC: u32 = 0x06;
 const KIND_GENERIC_COMPRESSIBLE: u32 = 0x08;
-const BIG_PAGE: u64 = u64_from_usize(rm::BIG_PAGE);
 
 /// The PTE kind a VA may carry for this memory. NVK asks for the generic
 /// compressible kind for images it decided to compress; only memory RM made
@@ -316,7 +316,7 @@ fn mapping_plan_paged(
     let s8_chooser = generic_kind != KIND_GENERIC && kind == Some(KIND_S8);
     let typed = kind.is_some() && (!compat.supports_kind_override() || s8_chooser);
     if pages == rm::PhysicalPages::Huge2M {
-        let block = u64_from_usize(rm::POOL_BLOCK_SIZE);
+        let block = POOL_BLOCK_SIZE.get();
         if kind.is_some()
             || offset != 0
             || length != block
@@ -335,10 +335,11 @@ fn mapping_plan_paged(
         });
     }
     let big_pages = pages == rm::PhysicalPages::Big64K;
+    let big_page = BIG_PAGE.get();
     let big = big_pages
-        && offset.is_multiple_of(BIG_PAGE)
-        && length.is_multiple_of(BIG_PAGE)
-        && address.is_some_and(|a| a.is_multiple_of(BIG_PAGE));
+        && offset.is_multiple_of(big_page)
+        && length.is_multiple_of(big_page)
+        && address.is_some_and(|a| a.is_multiple_of(big_page));
     if kind == Some(KIND_GENERIC_COMPRESSIBLE) && big_pages && !big {
         // RM rejects compressed PTEs at a VA not aligned to the big page.
         return Err(MemoryError::Invalid {

@@ -20,7 +20,7 @@ pub const WINDOW_END: GpuVa = GpuVa::new(1 << 40);
 /// `[512 GiB, 1 TiB)`.
 pub const REPLAY_START: GpuVa = GpuVa::new(1 << 39);
 /// The CPU page size the RM maps in; VA reservations are made in it.
-pub const PAGE: ByteSize = ByteSize::new(4096);
+pub use nv_rm_core::units::PAGE_SIZE as PAGE;
 
 const _: () = assert!(
     WINDOW_START.get() < REPLAY_START.get() && REPLAY_START.get() < WINDOW_END.get(),
@@ -163,8 +163,9 @@ impl Reservation {
         if size.get() == 0 || size.get() > window - (PAGE.get() - 1) {
             return Err(VaError::Size { size });
         }
-        let mask = PAGE.get() - 1;
-        let size = ByteSize::new((size.get() + mask) & !mask);
+        let Some(size) = size.checked_align_up(PAGE) else {
+            return Err(VaError::Size { size });
+        };
         let alignment = alignment.max(PAGE);
         if !alignment.get().is_power_of_two() {
             return Err(VaError::Alignment);
@@ -287,9 +288,7 @@ pub fn unbind(range: Range, size: ByteSize, bindings: &[Range]) -> Result<Unbind
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const KIB: u64 = 1024;
-    const GIB: u64 = 1024 * 1024 * KIB;
+    use nv_rm_core::units::{GIB, KIB};
 
     fn bytes(value: u64) -> ByteSize {
         ByteSize::new(value)

@@ -10,8 +10,8 @@
 //! - **Named field extraction** (`low_u32`, `high_u32`, `low_u16`, `low_u8`): the part of a wider
 //!   value that a hardware or bitstream field holds, written as a byte split so it needs no cast.
 //!
-//! - **Constant narrowing** (`const_u32_from_usize`): a `usize` constant into a `u32` field, checked
-//!   when the constant is evaluated.
+//! - **Constant narrowing** (`const_u32_from_usize`, `const_usize_from_u64`, `const_u32_from_u64`):
+//!   narrowing a constant into a smaller width, checked when the constant is evaluated.
 //!
 //! Signed/unsigned and narrowing conversions of values that may not fit are not here: they use
 //! `try_from` at the call site and handle the error.
@@ -75,6 +75,36 @@ pub const fn const_u32_from_usize(v: usize) -> u32 {
     v as u32
 }
 
+/// `u64 -> usize` for a constant (a page or block size): call it in a const context
+/// (`const { const_usize_from_u64(N) }`), where a value beyond `usize::MAX` fails the build.
+///
+/// # Panics
+/// If `v` exceeds `usize::MAX` (a build error in a const context).
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the assert above proves the value fits usize"
+)]
+pub const fn const_usize_from_u64(v: u64) -> usize {
+    assert!(v <= usize::MAX as u64, "constant does not fit usize");
+    v as usize
+}
+
+/// `u64 -> u32` for a constant (a page or alignment size): call it in a const context
+/// (`const { const_u32_from_u64(N) }`), where a value beyond `u32::MAX` fails the build.
+///
+/// # Panics
+/// If `v` exceeds `u32::MAX` (a build error in a const context).
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the assert above proves the value fits u32"
+)]
+pub const fn const_u32_from_u64(v: u64) -> u32 {
+    assert!(v <= u32::MAX as u64, "constant does not fit u32");
+    v as u32
+}
+
 /// Bits 31:0 of `v` (the `*_LO`/lower-dword half of a 64-bit address or value).
 #[inline]
 pub const fn low_u32(v: u64) -> u32 {
@@ -131,7 +161,12 @@ mod tests {
     #[test]
     fn constant_narrowing_keeps_the_value() {
         const RING: u32 = const_u32_from_usize(1024);
+        const PAGE_USIZE: usize = const_usize_from_u64(4096);
+        const PAGE_U32: u32 = const_u32_from_u64(4096);
         assert_eq!(RING, 1024);
         assert_eq!(const_u32_from_usize(0xffff_ffff), u32::MAX);
+        assert_eq!(PAGE_USIZE, 4096);
+        assert_eq!(PAGE_U32, 4096);
+        assert_eq!(const_u32_from_u64(u64::from(u32::MAX)), u32::MAX);
     }
 }

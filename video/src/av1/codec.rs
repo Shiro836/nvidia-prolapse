@@ -21,13 +21,13 @@ use nv_rm_core::push::method;
 const APPLICATION_ID_AV1: u32 = 0x12;
 const CONTROL_PARAMS_AV1: u32 = 0x5205a;
 
-fn align(v: u64, a: u64) -> u64 {
-    v.div_ceil(a) * a
-}
 /// AV1_TEMPORAL_MV_BUF_SIZE / AV1_SEGMENT_ID_BUF_SIZE (nvdec_drv.h).
 fn mv_seg_sizes(w: u32, h: u32) -> (u64, u64) {
-    let sb64 = align(u64::from(w), 128) * align(u64::from(h), 128) / 4096;
-    (align(sb64 * 256, 4096), align(sb64 * 128, 4096))
+    let sb64 = u64::from(w).next_multiple_of(128) * u64::from(h).next_multiple_of(128) / 4096;
+    (
+        (sb64 * 256).next_multiple_of(4096),
+        (sb64 * 128).next_multiple_of(4096),
+    )
 }
 
 /// Where the pictures of a DPB slot live.

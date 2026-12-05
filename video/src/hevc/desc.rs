@@ -153,7 +153,7 @@ pub fn build(
     put32(&mut d, 0x44, si.framestride[0]);
     put32(&mut d, 0x48, si.framestride[1]);
     // colMvBuffersize: 64-aligned picture, 16 bytes per 16x16 block, in 256-byte units.
-    let colmv = (sps.width.div_ceil(64) * 64) * (sps.height.div_ceil(64) * 64) / 16 / 256;
+    let colmv = sps.width.next_multiple_of(64) * sps.height.next_multiple_of(64) / 16 / 256;
     put32(&mut d, 0x4c, colmv);
     put32(&mut d, 0x50, si.filter.sao);
     put32(&mut d, 0x54, si.filter.bsd_ctrl);

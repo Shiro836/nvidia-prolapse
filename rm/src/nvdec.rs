@@ -44,10 +44,6 @@ use std::{rc::Rc, time::Duration, time::Instant};
 pub(crate) const DECODER_CLASSES: [u32; 4] = [0xcfb0, 0xcdb0, 0xc9b0, 0xc7b0];
 const NV2080_ENGINE_TYPE_NVDEC0: u32 = 0x13;
 
-const fn round_up(v: usize, a: usize) -> usize {
-    v.div_ceil(a) * a
-}
-
 pub use nv_video::nvdec_hevc::HevcFrame;
 
 /// An HEVC stream prepared for [`decode_hevc`]: the slice data and one picture descriptor
@@ -281,7 +277,7 @@ impl VideoChannel {
         let entry = (self.command_va + u64_from_usize(self.cmd_off))
             | (u64_from_usize(words.len()) << 42)
             | (1 << 41);
-        self.cmd_off += round_up(words.len() * 4, 256);
+        self.cmd_off += (words.len() * 4).next_multiple_of(256);
         self.ring.write_u32(self.put * 8, low_u32(entry))?;
         self.ring.write_u32(self.put * 8 + 4, high_u32(entry))?;
         self.put = (self.put + 1) % ENTRIES;
@@ -344,20 +340,22 @@ pub fn decode_hevc(device: &Rc<Device>, stream: &HevcStream) -> Result<DecodeRep
     let decoder_class = ch.decoder_class;
 
     // Geometry (tinygrad ops_nv.py _ensure_has_vid_hw / encdec).
-    let (w64, h64) = (round_up(stream.luma_w, 64), round_up(stream.luma_h, 64));
-    let chroma_offset = w64 * h64;
-    let surface_size = round_up(
-        chroma_offset + w64 * round_up(stream.luma_h.div_ceil(2), 64),
-        1 << 16,
+    let (w64, h64) = (
+        stream.luma_w.next_multiple_of(64),
+        stream.luma_h.next_multiple_of(64),
     );
-    let coloc_size = round_up(h64 * h64 + w64 * h64 / 16, 2 << 20);
+    let chroma_offset = w64 * h64;
+    let surface_size = (chroma_offset + w64 * stream.luma_h.div_ceil(2).next_multiple_of(64))
+        .next_multiple_of(1 << 16);
+    let coloc_size = (h64 * h64 + w64 * h64 / 16).next_multiple_of(2 << 20);
     let intra_top_off = h64 * (608 + 4864 + 152 + 2000);
     let blackwell = decoder_class >= 0xcfb0;
-    let intra_unk_off = round_up(intra_top_off, 0x10000) + (64 << 10);
-    let filter_size = round_up(intra_unk_off + if blackwell { 2 << 20 } else { 0 }, 2 << 20);
+    let intra_unk_off = intra_top_off.next_multiple_of(0x10000) + (64 << 10);
+    let filter_size =
+        (intra_unk_off + if blackwell { 2 << 20 } else { 0 }).next_multiple_of(2 << 20);
     let max_frame = stream.frames.iter().map(|f| f.size).max().unwrap_or(0);
-    let bitstream_size = round_up(max_frame + 4096, 1 << 16);
-    let desc_size = round_up(stream.descriptors.len(), 4096);
+    let bitstream_size = (max_frame + 4096).next_multiple_of(1 << 16);
+    let desc_size = stream.descriptors.len().next_multiple_of(4096);
 
     let (_coloc_mem, coloc) = ch.buffer(coloc_size)?;
     let (_filter_mem, filter) = ch.buffer(filter_size)?;
@@ -613,7 +611,7 @@ pub fn decode_vp9(device: &Rc<Device>, packets: &[&[u8]]) -> Result<Vp9Report> {
     let mut ch = VideoChannel::new(device)?;
     let decoder_class = ch.decoder_class;
     let max_packet = packets.iter().map(|p| p.len()).max().unwrap_or(0);
-    let (bits_mem, bits) = ch.buffer(round_up(max_packet + 4096, 1 << 16))?;
+    let (bits_mem, bits) = ch.buffer((max_packet + 4096).next_multiple_of(1 << 16))?;
     let (desc_mem, desc) = ch.buffer(VP9_DESC)?;
     let (_seg_mem, seg) = ch.buffer(2 * VP9_SEG_SIZE)?;
     let (_mv_mem, colmv) = ch.buffer(2 * VP9_COLMV_SIZE)?;
@@ -667,14 +665,17 @@ pub fn decode_vp9(device: &Rc<Device>, packets: &[&[u8]]) -> Result<Vp9Report> {
             }
             let (w, hh) = (usize_from_u32(h.width), usize_from_u32(h.height));
             let (stride, chroma, size) = *geometry.get_or_insert_with(|| {
-                let (w64, h64) = (round_up(w, 64), round_up(hh, 64));
+                let (w64, h64) = (w.next_multiple_of(64), hh.next_multiple_of(64));
                 (
                     w64,
                     w64 * h64,
-                    round_up(w64 * h64 + w64 * round_up(hh.div_ceil(2), 64), 1 << 16),
+                    (w64 * h64 + w64 * hh.div_ceil(2).next_multiple_of(64))
+                        .next_multiple_of(1 << 16),
                 )
             });
-            if round_up(w, 64) > stride || round_up(w, 64) * round_up(hh, 64) > chroma {
+            if w.next_multiple_of(64) > stride
+                || w.next_multiple_of(64) * hh.next_multiple_of(64) > chroma
+            {
                 return Err(Error::Contract(format!(
                     "VP9: frame grows to {w}x{hh} beyond the first frame's surfaces (resize unsupported)"
                 )));

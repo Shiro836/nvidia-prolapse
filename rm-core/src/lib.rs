@@ -15,4 +15,7 @@ pub mod reclaim;
 pub mod units;
 
 pub use error::{ChannelError, Error, MemoryError, Result, SyncError, WaitError};
-pub use units::{ByteSize, ClassId, FenceValue, GpuVa, RmHandle};
+pub use units::{
+    BIG_PAGE, ByteSize, ClassId, FenceValue, GIB, GpuVa, KIB, MIB, PAGE_SIZE, POOL_BLOCK_SIZE,
+    RmHandle,
+};
