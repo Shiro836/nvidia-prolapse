@@ -33,15 +33,20 @@ def ninja_load():
 def run(command, **kwargs):
     subprocess.run([str(x) for x in command], check=True, **kwargs)
 
-# Meson options our patches no longer define. A build dir configured with one fails `meson setup`
-# ("Unknown option"; meson replays meson-private/cmd_line.txt), so its stored configuration is dropped
-# and the dir set up afresh (objects stay).
+# Meson options removed from or added to our patches. On --reconfigure Meson validates -D flags
+# against the stored coredata.dat / cmd_line.txt before re-reading meson_options.txt, failing with
+# "Unknown option". Drop the stored configuration when either mismatches so setup runs fresh in place
+# while keeping compiled objects and build dir contents.
 REMOVED_MESON_OPTIONS = ("nvk-rm-backend",)
+REQUIRED_MESON_OPTIONS = ("nvk-rm-rust-lib",)
 
 def drop_removed_options(build):
     private = Path(build) / "meson-private"
     stored = private / "cmd_line.txt"
-    if stored.exists() and any(f"{name} =" in stored.read_text() for name in REMOVED_MESON_OPTIONS):
+    core = private / "coredata.dat"
+    stale_removed = stored.exists() and any(f"{name} =" in stored.read_text() for name in REMOVED_MESON_OPTIONS)
+    missing_required = core.exists() and any(name.encode() not in core.read_bytes() for name in REQUIRED_MESON_OPTIONS)
+    if stale_removed or missing_required:
         for name in ("coredata.dat", "cmd_line.txt"):
             (private / name).unlink(missing_ok=True)
 
