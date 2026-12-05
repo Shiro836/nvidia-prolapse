@@ -1,0 +1,64 @@
+name: Check driver profiles
+
+on:
+  pull_request:
+    paths:
+      - "rm/tools/profiles/**"
+      - "rm/src/compat_data.rs"
+      - "rm/tools/compat-provenance.json"
+      - "rm/tools/driver-profile.py"
+      - "rm/tools/generate-compat.py"
+      - ".github/workflows/check-driver-profiles.yml"
+  workflow_dispatch:
+    inputs:
+      fail_on_missing_upstream:
+        description: "Fail the workflow if upstream OGKM has unprofiled releases"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  check-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check compat_data.rs and provenance sync
+        run: python3 rm/tools/driver-profile.py apply --check
+
+  verify-profiles:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install multilib C toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-multilib binutils
+      - name: Sparse-clone NVIDIA/open-gpu-kernel-modules headers
+        run: |
+          git clone --filter=blob:none --no-checkout \
+            https://github.com/NVIDIA/open-gpu-kernel-modules.git /tmp/ogkm
+          git -C /tmp/ogkm sparse-checkout init --cone
+          git -C /tmp/ogkm sparse-checkout set \
+            src/common/sdk/nvidia/inc \
+            src/common/inc \
+            src/nvidia/arch/nvalloc/unix/include \
+            kernel-open/common/inc \
+            src/nvidia-modeset/kapi/interface \
+            src/nvidia-modeset/interface \
+            kernel-open/nvidia-drm \
+            src/common/unix/common/inc
+      - name: Verify all checked-in profiles (m32 == m64)
+        run: python3 rm/tools/driver-profile.py verify --ogkm /tmp/ogkm --all --checkout
+
+  check-upstream:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check upstream OGKM releases
+        run: |
+          args=()
+          if [ "${{ inputs.fail_on_missing_upstream }}" = "true" ]; then
+            args+=(--fail-on-missing)
+          fi
+          python3 rm/tools/driver-profile.py check-upstream "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -72,6 +72,15 @@ for directory in additional:
  versions[tag]=tuple({**old,**new} for old,new in zip(original,extra))
  provenance=directory/'provenance.json'
  files.append({'path':str(provenance.relative_to(ROOT)),'sha256':hashlib.sha256(provenance.read_bytes()).hexdigest()})
+for measured in sorted((NATIVE/'tools/profiles').glob('*/probe.tsv')):
+ tag=measured.parent.name
+ table=parse(measured)
+ if tag in versions and versions[tag]!=table:
+  raise ValueError(f'{tag}: checked-in profile disagrees with the public archive')
+ versions[tag]=table
+ meta=measured.with_name('meta.json')
+ if meta.exists():
+  files.append({'path':str(meta.relative_to(ROOT)),'sha256':hashlib.sha256(meta.read_bytes()).hexdigest()})
 ref_shapes,ref_constants=versions['615.71.09']
 # Keep all measured structures/constants, including DRM for callers' strict checks.
 all_shapes=[];shape_ids={};profiles=[];profile_ids={};tags=[]

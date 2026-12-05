@@ -28,6 +28,6 @@ they are.
 
 `./build.sh` builds everything for the host and for Android x86_64 and i686.
 
-Contributors: [RUST.md](RUST.md) is the standard every crate follows.
+Contributors: [RUST.md](RUST.md) is the standard every crate follows. To add or verify an NVIDIA driver release profile, see [docs/adding-driver-version.md](docs/adding-driver-version.md).
 
 Licence: MIT (see [LICENSE](LICENSE)). Third-party code keeps its upstream licence.
