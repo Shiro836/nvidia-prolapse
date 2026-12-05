@@ -2526,6 +2526,91 @@ mod tests {
         assert_eq!(nv_c2_abi_sizes().output, size_of::<NvC2Output>());
     }
 
+    unsafe extern "C" fn test_fetch_enomem(
+        _user_data: *mut c_void,
+        _width: u32,
+        _height: u32,
+        _format: u32,
+        _out: *mut NvC2OutputBuffer,
+    ) -> c_int {
+        -i32::try_from(sys::ENOMEM).unwrap()
+    }
+
+    #[test]
+    fn no_memory_maps_to_c2_no_memory_across_c_abi() {
+        assert_eq!(
+            nv_c2_fatal_status_for_c2_error(NVC2_C2_NO_MEMORY),
+            NVC2_C2_NO_MEMORY
+        );
+        assert_eq!(
+            nv_c2_fatal_status_for_c2_error(NVC2_C2_BAD_VALUE),
+            NVC2_C2_CORRUPTED
+        );
+
+        let mut store: *mut NvC2Store = ptr::null_mut();
+        let mut err: [c_char; 128] = [0; 128];
+        // SAFETY: `store` and `err` are valid stack slots.
+        let rc = unsafe {
+            nv_c2_store_open(&raw mut store, ptr::null_mut(), err.as_mut_ptr(), err.len())
+        };
+        assert_eq!(rc, NVC2_STORE_OK);
+        // SAFETY: `store` is valid.
+        let dev = unsafe { nv_c2_store_device(store) };
+        let cfg = NvC2DecoderConfig {
+            codec: Codec::Vp9.as_raw(),
+            max_width: 1920,
+            max_height: 1080,
+            bit_depth: 8,
+            extra_output_slots: 0,
+            codec_config: ptr::null(),
+            codec_config_len: 0,
+        };
+        let mut c2_st = -1;
+        // SAFETY: `dev`, `cfg`, `c2_st`, and `err` are valid.
+        let dec = unsafe {
+            nv_c2_decoder_create(
+                dev,
+                &raw const cfg,
+                &raw mut c2_st,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert!(!dec.is_null());
+
+        let pool = NvC2PoolCallbacks {
+            user_data: ptr::null_mut(),
+            fetch: Some(test_fetch_enomem),
+            discard: None,
+        };
+        let unit = [1u8, 2, 3, 4];
+        let mut out_ptr: *const NvC2Output = ptr::null();
+        let mut out_len = 0usize;
+        // SAFETY: `dec`, `unit`, `pool`, `out_ptr`, and `out_len` are valid.
+        let q_rc = unsafe {
+            nv_c2_decoder_queue(
+                dec,
+                unit.as_ptr(),
+                unit.len(),
+                1,
+                false,
+                false,
+                &raw const pool,
+                &raw mut out_ptr,
+                &raw mut out_len,
+            )
+        };
+        assert_eq!(q_rc, NVC2_STATUS_ERROR);
+        // SAFETY: `dec` is a valid decoder returned by `nv_c2_decoder_create`.
+        let fatal_st = unsafe { nv_c2_decoder_fatal_c2_status(dec) };
+        assert_eq!(fatal_st, NVC2_C2_NO_MEMORY);
+
+        // SAFETY: `dec` was created by `nv_c2_decoder_create` and freed once before `store`.
+        unsafe { nv_c2_decoder_destroy(dec) };
+        // SAFETY: `store` was created by `nv_c2_store_open` and freed once.
+        unsafe { nv_c2_store_close(store) };
+    }
+
     #[test]
     #[cfg_attr(
         miri,

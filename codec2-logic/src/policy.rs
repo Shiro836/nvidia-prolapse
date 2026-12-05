@@ -496,8 +496,8 @@ pub const fn clamp_color_aspects(aspects: ColorAspects) -> ColorAspects {
 /// Map a component fatal error kind to `c2_status_t` for `Listener::onError_nb`.
 pub const fn c2_status_for_fatal_error(kind: FatalErrorKind) -> i32 {
     match kind {
-        FatalErrorKind::NoMemory
-        | FatalErrorKind::DeviceLost
+        FatalErrorKind::NoMemory => c2_status::NO_MEMORY,
+        FatalErrorKind::DeviceLost
         | FatalErrorKind::Unsupported
         | FatalErrorKind::Invalid
         | FatalErrorKind::PoolFailed
@@ -632,5 +632,24 @@ mod tests {
                 matrix: c2_color::MATRIX_OTHER,
             }
         );
+    }
+
+    #[test]
+    fn fatal_error_status_preserves_no_memory() {
+        assert_eq!(
+            c2_status_for_fatal_error(FatalErrorKind::NoMemory),
+            c2_status::NO_MEMORY
+        );
+        for kind in [
+            FatalErrorKind::DeviceLost,
+            FatalErrorKind::Unsupported,
+            FatalErrorKind::Invalid,
+            FatalErrorKind::PoolFailed,
+            FatalErrorKind::FormatMismatch,
+            FatalErrorKind::FenceTimeout,
+            FatalErrorKind::Other,
+        ] {
+            assert_eq!(c2_status_for_fatal_error(kind), c2_status::CORRUPTED);
+        }
     }
 }
