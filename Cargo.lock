@@ -66,6 +66,17 @@ name = "gralloc-sys"
 version = "0.1.0"
 
 [[package]]
+name = "gralloc-tests"
+version = "0.1.0"
+dependencies = [
+ "gralloc-sys",
+ "libc",
+ "nv-rm-core",
+ "vk-probes",
+ "vk-test-sys",
+]
+
+[[package]]
 name = "hal"
 version = "0.1.0"
 dependencies = [

@@ -72,18 +72,26 @@ out/host32/$(SONAME): $(RUST_SRCS) Makefile
 	    --target i686-unknown-linux-gnu --target-dir $(RUST_TARGET_DIR)
 	cp -f $(RUST_TARGET_DIR)/i686-unknown-linux-gnu/release/$(SONAME) $@
 
-out/host/alloc-test: test/alloc-test.c $(HDRS) Makefile
-	@mkdir -p $(@D)
-	$(HOST_CC) -std=c11 -O1 -g $(PREFIX_MAP) $(WARN) -Iinclude -I/usr/include/libdrm -o $@ test/alloc-test.c -lvulkan -ldl -lpthread
+GRALLOC_TEST_TARGET_DIR := out/rust-tests-target
+GRALLOC_TEST_SRCS := tests-rs/Cargo.toml $(wildcard tests-rs/src/*.rs tests-rs/src/bin/*.rs)
 
-LOCKTEST_CFLAGS := -std=c11 -O1 -g $(PREFIX_MAP) $(WARN) -Iinclude -I/usr/include/libdrm
-out/host/lock-test: test/lock-test.c $(HDRS) Makefile
+out/host/.gralloc-tests.stamp: $(GRALLOC_TEST_SRCS) $(HDRS) Makefile
+	@mkdir -p out/host
+	$(CARGO) build --offline --locked --release -p gralloc-tests --bin alloc-test --bin lock-test \
+	    --manifest-path ../Cargo.toml --target-dir $(GRALLOC_TEST_TARGET_DIR)
+	cp -f $(GRALLOC_TEST_TARGET_DIR)/release/alloc-test out/host/alloc-test
+	cp -f $(GRALLOC_TEST_TARGET_DIR)/release/lock-test out/host/lock-test
+	@touch $@
+
+out/host/alloc-test out/host/lock-test: out/host/.gralloc-tests.stamp
+
+out/host32/lock-test: $(GRALLOC_TEST_SRCS) $(HDRS) Makefile
 	@mkdir -p $(@D)
-	$(HOST_CC) $(LOCKTEST_CFLAGS) -o $@ test/lock-test.c -lvulkan -lEGL -lGLESv2 -ldl
-out/host32/lock-test: test/lock-test.c $(HDRS) Makefile
-	@mkdir -p $(@D)
-	$(HOST_CC) -m32 -D_FILE_OFFSET_BITS=64 $(LOCKTEST_CFLAGS) -o $@ test/lock-test.c -L/usr/lib32 \
-	    -lvulkan -lEGL -lGLESv2 -ldl
+	CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER="$(HOST_CC)" \
+	    RUSTFLAGS="-Clink-arg=-m32" \
+	    $(CARGO) build --offline --locked --release -p gralloc-tests --bin lock-test \
+	    --manifest-path ../Cargo.toml --target i686-unknown-linux-gnu --target-dir $(GRALLOC_TEST_TARGET_DIR)
+	cp -f $(GRALLOC_TEST_TARGET_DIR)/i686-unknown-linux-gnu/release/lock-test $@
 
 # alloc-test (layout rule, LINEAR CPU buffers, formats, leaks), then lock-test for CPU-mapped
 # render targets (block-linear + GPU staging copy). Runs host32 lock-test when i686-unknown-linux-gnu is installed.
@@ -284,22 +292,32 @@ HOSTMG_SRC ?= $(MG_SRC)
 HOSTMG_INC  = -I$(HOSTMG_SRC) -I$(HOSTMG_SRC)/gbm_mesa_driver -Iout/minigbm-gen \
               -isystem $(A13SRC)/system-core/libcutils/include -isystem $(A13SRC)/system-logging/liblog/include \
               -I/usr/include/libdrm
-HOSTMG_FLAGS = -O1 -g $(PREFIX_MAP) -Wall -Wno-unused-parameter -D_GNU_SOURCE -DDRV_EXTERNAL $(HOSTMG_INC)
-out/host/import-lock-test: test/import-lock-test.c $(MG_SRC)/.stamp Makefile
+HOSTMG_FLAGS = -O1 -g -fPIC $(PREFIX_MAP) -Wall -Wno-unused-parameter -D_GNU_SOURCE -DDRV_EXTERNAL $(HOSTMG_INC)
+out/host/libhostmg.so: test/minigbm-shim.c $(MG_SRC)/.stamp Makefile
 	@rm -rf out/host/hostmg-obj && mkdir -p out/host/hostmg-obj
 	@set -e; for s in $(HOSTMG_C); do $(HOST_CC) -std=gnu11 $(HOSTMG_FLAGS) -c $(HOSTMG_SRC)/$$s -o out/host/hostmg-obj/$$(basename $$s).o; done
 	@set -e; for s in $(HOSTMG_CXX); do clang++ -std=c++17 -fno-exceptions -fno-rtti -Wno-reorder-init-list -include utility -include functional -include cassert $(HOSTMG_FLAGS) -c $(HOSTMG_SRC)/$$s -o out/host/hostmg-obj/$$(basename $$s).o; done
-	$(HOST_CC) -std=gnu11 $(HOSTMG_FLAGS) -Wextra -Werror -c test/import-lock-test.c -o out/host/hostmg-obj/import-lock-test.o
-	g++ -o $@ out/host/hostmg-obj/*.o -ldrm -ldl -lpthread
+	$(HOST_CC) -std=gnu11 $(HOSTMG_FLAGS) -Wextra -Werror -c test/minigbm-shim.c -o out/host/hostmg-obj/minigbm-shim.o
+	g++ -shared -Wl,-soname,libhostmg.so -o $@ out/host/hostmg-obj/*.o -ldrm -ldl -lpthread
+
+out/host/import-lock-test: out/host/libhostmg.so $(GRALLOC_TEST_SRCS) Makefile
+	@mkdir -p $(@D)
+	RUSTFLAGS="-C link-arg=-rdynamic" \
+	    $(CARGO) build --offline --locked --release -p gralloc-tests --bin import-lock-test \
+	    --manifest-path ../Cargo.toml --target-dir $(GRALLOC_TEST_TARGET_DIR)
+	cp -f $(GRALLOC_TEST_TARGET_DIR)/release/import-lock-test $@
 
 import-lock-test: out/host/$(SONAME) out/host/import-lock-test
 	DISPLAY= WAYLAND_DISPLAY= LD_LIBRARY_PATH=$(CURDIR)/out/host ./out/host/import-lock-test
 
 # guest-import-lock: the same check in the guest through cros_gralloc_driver of a libminigbm given
 # by path (push it and the binary to /data/local/tmp; no vendor mount is touched)
-out/android/guest-import-lock: test/guest-import-lock.c Makefile
+out/android/guest-import-lock: $(GRALLOC_TEST_SRCS) Makefile
 	@mkdir -p $(@D)
-	$(NDK_CC) -std=gnu11 -O1 -g $(PREFIX_MAP) $(WARN) -o $@ test/guest-import-lock.c -landroid -lnativewindow -ldl
+	CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$(NDK_CC)" \
+	    $(CARGO) build --offline --locked --release -p gralloc-tests --bin guest-import-lock \
+	    --manifest-path ../Cargo.toml --target x86_64-linux-android --target-dir $(GRALLOC_TEST_TARGET_DIR)
+	cp -f $(GRALLOC_TEST_TARGET_DIR)/x86_64-linux-android/release/guest-import-lock $@
 
 check-header: $(MG_SRC)/.stamp
 	@tail -n +11 include/gbm_mesa_wrapper.h | cmp - $(MINIGBM)/gbm_mesa_driver/gbm_mesa_wrapper.h && \

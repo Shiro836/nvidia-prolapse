@@ -1,0 +1,43 @@
+[package]
+name = "gralloc-tests"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Host and Android test harnesses for libgbm_mesa_wrapper.so and minigbm gralloc"
+
+[lib]
+name = "gralloc_tests"
+path = "src/lib.rs"
+doctest = false
+
+[[bin]]
+name = "alloc-test"
+path = "src/bin/alloc-test.rs"
+test = false
+
+[[bin]]
+name = "lock-test"
+path = "src/bin/lock-test.rs"
+test = false
+
+[[bin]]
+name = "import-lock-test"
+path = "src/bin/import-lock-test.rs"
+test = false
+
+[[bin]]
+name = "guest-import-lock"
+path = "src/bin/guest-import-lock.rs"
+test = false
+
+[dependencies]
+gralloc-sys = { path = "../../gralloc-sys" }
+libc = "=0.2.191"
+nv-rm-core = { path = "../../rm-core" }
+vk-probes = { path = "../../tests/vulkan" }
+vk-test-sys = { path = "../../tests/vulkan/vk-test-sys" }
+
+[lints]
+workspace = true

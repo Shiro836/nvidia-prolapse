@@ -2,7 +2,7 @@
 # Every member uses `[lints] workspace = true` and `edition.workspace = true`.
 [workspace]
 resolver = "3"
-members = ["codec2", "codec2-logic", "codec2-sys", "gralloc", "gralloc-logic", "gralloc-sys", "hal", "hal-logic", "hal-sys", "hal/tests-rs", "nv-ffi", "nvkmd-harness", "nvkmd-rm", "nvkmd-rm-logic", "nvkmd-sys", "nvrm-gallium", "nvrm-logic", "nvrm-sys", "rm", "rm-abi", "rm-core", "rm-sys", "tests/vulkan", "tests/vulkan/vk-test-sys", "video"]
+members = ["codec2", "codec2-logic", "codec2-sys", "gralloc", "gralloc-logic", "gralloc-sys", "gralloc/tests-rs", "hal", "hal-logic", "hal-sys", "hal/tests-rs", "nv-ffi", "nvkmd-harness", "nvkmd-rm", "nvkmd-rm-logic", "nvkmd-sys", "nvrm-gallium", "nvrm-logic", "nvrm-sys", "rm", "rm-abi", "rm-core", "rm-sys", "tests/vulkan", "tests/vulkan/vk-test-sys", "video"]
 
 [workspace.package]
 edition = "2024"
