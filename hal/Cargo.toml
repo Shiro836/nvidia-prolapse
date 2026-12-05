@@ -1,0 +1,28 @@
+[package]
+name = "hal"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Android Vulkan HAL (vulkan.nvidia.so) over NVIDIA's Vulkan ICD or source-built NVK"
+
+[lib]
+name = "vulkan_nvidia"
+crate-type = ["cdylib"]
+# Exported C ABI symbol is HMI in vulkan.nvidia.so; unit tests exercise internal boundary modules.
+doctest = false
+
+[features]
+# Source-built Mesa NVK over the Rust RM backend (libvulkan_nouveau.so).
+source-rm = []
+
+[dependencies]
+hal-logic = { path = "../hal-logic" }
+hal-sys = { path = "../hal-sys" }
+nv-ffi = { path = "../nv-ffi" }
+nv-rm-core = { path = "../rm-core" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

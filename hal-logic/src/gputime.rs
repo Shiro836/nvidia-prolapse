@@ -97,6 +97,24 @@ pub enum GtXferOp {
 }
 
 impl GtXferOp {
+    /// Numeric transfer subtype discriminant matching the `#[repr(u8)]` layout.
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::CopyBuffer => 0,
+            Self::CopyImage => 1,
+            Self::CopyBufferToImage => 2,
+            Self::CopyImageToBuffer => 3,
+            Self::BlitImage => 4,
+            Self::ResolveImage => 5,
+            Self::ClearColorImage => 6,
+            Self::ClearDepthStencil => 7,
+            Self::FillBuffer => 8,
+            Self::UpdateBuffer => 9,
+        }
+    }
+}
+
+impl GtXferOp {
     /// Operation name printed in gputime reports.
     pub const fn name(self) -> &'static str {
         match self {

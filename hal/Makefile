@@ -23,6 +23,8 @@ NDK_CC   := $(TC)/bin/x86_64-linux-android33-clang
 NDK_CC32 := $(TC)/bin/i686-linux-android33-clang
 READELF  := $(TC)/bin/llvm-readelf
 HOSTCC   ?= gcc
+CARGO    ?= cargo
+NVHAL_BACKEND ?= rust
 PYTHON   := python3 -I
 VKXML    ?= /usr/share/vulkan/registry/vk.xml
 HOST_VKINC ?= /usr/include/vulkan
@@ -34,6 +36,11 @@ SRCS := src/hal.c src/device.c src/anb.c src/ahb.c src/imgxlate.c src/util.c src
 GEN  := out/gen/nvhal_gen.c
 HDRS := src/nvhal.h src/nvhal_ahb.h src/nvhal_astc.h $(wildcard include/android/*/*.h) \
         include/minigbm/cros_gralloc_handle.h include/host/android/hardware_buffer.h
+RUST_TARGET_DIR := out/rust-target
+RUST_SRCS := Cargo.toml build.rs vulkan.nvidia.ver src/etc2_decoder.comp tools/astc-luts-gen.cpp \
+             $(wildcard src/*.rs) \
+             ../hal-logic/Cargo.toml $(wildcard ../hal-logic/src/*.rs) \
+             ../hal-sys/Cargo.toml $(wildcard ../hal-sys/src/*.rs)
 
 # ---- Mesa (ASTC decoder) ----
 MESA     ?= ../build/mesa-git
@@ -90,7 +97,11 @@ COMMON_CFLAGS := -std=c11 -D_GNU_SOURCE -DVK_NO_PROTOTYPES -DVK_USE_PLATFORM_AND
 LDFLAGS_SO    := -shared -Wl,-z,defs -Wl,--no-undefined -Wl,-soname,vulkan.nvidia.so
 
 .PHONY: all host android android32 host32 check coverage test test32 driver-check syncfd-check hal-fence-check clean
+ifeq ($(NVHAL_BACKEND),rust)
+all: host android android32 check
+else
 all: host android android32 host32 check
+endif
 host: out/host/vulkan.nvidia.so out/host/anb-roundtrip out/host/ahb-roundtrip out/host/ext-duplicates \
       out/host/ext-duplicates-asan out/host/loader-pd out/host/astc-roundtrip out/host/etc2-roundtrip out/host/ahb-yuv
 android: out/android/vulkan.nvidia.so out/android/ext-duplicates
@@ -105,10 +116,44 @@ out/host out/android out/android32 out/host32 out/gen:
 $(GEN): tools/vkimage-coverage.py tools/image-hidden-exts.txt src/hal.c src/imgxlate.c $(VKXML) | out/gen
 	$(PYTHON) tools/vkimage-coverage.py --xml $(VKXML) --hal-c src/hal.c --hal-c src/imgxlate.c \
 	    --hidden tools/image-hidden-exts.txt $(GEN_HDRS) --out $@
+ifeq ($(NVHAL_BACKEND),rust)
+coverage: tools/vkimage-coverage.py tools/image-hidden-exts.txt src/lib.rs src/imgxlate.rs $(VKXML) | out/gen
+	$(PYTHON) tools/vkimage-coverage.py --xml $(VKXML) --hal-rs src/lib.rs --hal-rs src/imgxlate.rs \
+	    --hidden tools/image-hidden-exts.txt $(GEN_HDRS) --rust-out out/gen/registry_check.rs --report
+else
 coverage: tools/vkimage-coverage.py
 	$(PYTHON) tools/vkimage-coverage.py --xml $(VKXML) --hal-c src/hal.c --hal-c src/imgxlate.c \
 	    --hidden tools/image-hidden-exts.txt $(GEN_HDRS) --out $(GEN) --report
+endif
 
+ifeq ($(NVHAL_BACKEND),rust)
+out/host/vulkan.nvidia.so: $(RUST_SRCS) Makefile | out/host
+	MESA="$(abspath $(MESA))" GLSLANG="$(GLSLANG)" SPIRV_VAL="$(SPIRV_VAL)" HOSTCXX="$(HOSTCXX)" \
+	    $(CARGO) build --offline --locked --release -p hal --manifest-path ../Cargo.toml \
+	    --target-dir $(RUST_TARGET_DIR)
+	cp -f $(RUST_TARGET_DIR)/release/libvulkan_nvidia.so $@
+
+out/android/vulkan.nvidia.so: $(RUST_SRCS) Makefile | out/android
+	MESA="$(abspath $(MESA))" GLSLANG="$(GLSLANG)" SPIRV_VAL="$(SPIRV_VAL)" HOSTCXX="$(HOSTCXX)" \
+	    CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$(NDK_CC)" \
+	    $(CARGO) build --offline --locked --release -p hal --manifest-path ../Cargo.toml \
+	    --target x86_64-linux-android --target-dir $(RUST_TARGET_DIR)
+	cp -f $(RUST_TARGET_DIR)/x86_64-linux-android/release/libvulkan_nvidia.so $@
+
+out/android32/vulkan.nvidia.so: $(RUST_SRCS) Makefile | out/android32
+	MESA="$(abspath $(MESA))" GLSLANG="$(GLSLANG)" SPIRV_VAL="$(SPIRV_VAL)" HOSTCXX="$(HOSTCXX)" \
+	    CARGO_TARGET_I686_LINUX_ANDROID_LINKER="$(NDK_CC32)" \
+	    $(CARGO) build --offline --locked --release -p hal --manifest-path ../Cargo.toml \
+	    --target i686-linux-android --target-dir $(RUST_TARGET_DIR)
+	cp -f $(RUST_TARGET_DIR)/i686-linux-android/release/libvulkan_nvidia.so $@
+
+out/host32/vulkan.nvidia.so: $(RUST_SRCS) Makefile | out/host32
+	MESA="$(abspath $(MESA))" GLSLANG="$(GLSLANG)" SPIRV_VAL="$(SPIRV_VAL)" HOSTCXX="$(HOSTCXX)" \
+	    CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER="$(HOSTCC)" RUSTFLAGS="-Clink-arg=-m32" \
+	    $(CARGO) build --offline --locked --release -p hal --manifest-path ../Cargo.toml \
+	    --target i686-unknown-linux-gnu --target-dir $(RUST_TARGET_DIR)
+	cp -f $(RUST_TARGET_DIR)/i686-unknown-linux-gnu/release/libvulkan_nvidia.so $@
+else
 # Host: system Vulkan headers (/usr/include/vulkan), no libvulkan link; the NDK's
 # <android/hardware_buffer.h> types come from include/host (subset copy).
 out/host/vulkan.nvidia.so: $(SRCS) $(GEN) $(ASTC_GEN) $(HDRS) | out/host
@@ -122,12 +167,13 @@ out/android/vulkan.nvidia.so: $(SRCS) $(GEN) $(ASTC_GEN) $(HDRS) | out/android
 # converts them with NVHAL_ND_U64/NVHAL_U64_ND (nvhal.h), never through uintptr_t.
 out/android32/vulkan.nvidia.so: $(SRCS) $(GEN) $(ASTC_GEN) $(HDRS) | out/android32
 	$(NDK_CC32) $(COMMON_CFLAGS) $(LDFLAGS_SO) -o $@ $(SRCS) $(GEN) out/gen/nvhal_astc_luts.c -llog -ldl
-out/android32/ext-duplicates: test/ext-duplicates.c $(wildcard include/android/*/*.h) | out/android32
-	$(NDK_CC32) $(TEST_CFLAGS) -o $@ test/ext-duplicates.c -ldl
 
 # Host 32-bit (gcc -m32, lib32-glibc): real pixels on the host GPU through the lib32 ICD.
 out/host32/vulkan.nvidia.so: $(SRCS) $(GEN) $(ASTC_GEN) $(HDRS) | out/host32
 	$(HOSTCC) -m32 $(COMMON_CFLAGS) -Iinclude/host $(LDFLAGS_SO) -o $@ $(SRCS) $(GEN) out/gen/nvhal_astc_luts.c -ldl -lpthread
+endif
+out/android32/ext-duplicates: test/ext-duplicates.c $(wildcard include/android/*/*.h) | out/android32
+	$(NDK_CC32) $(TEST_CFLAGS) -o $@ test/ext-duplicates.c -ldl
 out/host32/anb-roundtrip: test/anb-roundtrip.c include/minigbm/cros_gralloc_handle.h $(wildcard include/android/*/*.h) | out/host32
 	$(HOSTCC) -m32 $(TEST_CFLAGS) -o $@ test/anb-roundtrip.c -ldl
 out/host32/loader-pd: test/loader-pd.c $(wildcard include/android/*/*.h) | out/host32
@@ -216,6 +262,20 @@ out/android/ext-duplicates: test/ext-duplicates.c $(wildcard include/android/*/*
 
 # The command-buffer lookup cache is dynamic (general/local-dynamic model) TLS: __tls_get_addr comes from
 # bionic's libc (LIBC_Q) on Android and from ld-linux on glibc; no static TLS in either build.
+ifeq ($(NVHAL_BACKEND),rust)
+check: out/android/vulkan.nvidia.so out/android32/vulkan.nvidia.so out/host/vulkan.nvidia.so tools/check-exports.py
+	$(PYTHON) tools/check-exports.py --readelf $(READELF) --allow-needed liblog.so,libdl.so,libc.so \
+	    out/android/vulkan.nvidia.so
+	$(PYTHON) tools/check-exports.py --readelf $(READELF) --allow-needed liblog.so,libdl.so,libc.so --hmi-size 128 \
+	    out/android32/vulkan.nvidia.so
+	$(PYTHON) tools/check-exports.py --readelf $(READELF) --allow-needed libgcc_s.so.1,libc.so.6,ld-linux-x86-64.so.2 \
+	    out/host/vulkan.nvidia.so
+	@if rustup target list --installed 2>/dev/null | grep -qx i686-unknown-linux-gnu; then \
+	    $(MAKE) out/host32/vulkan.nvidia.so && \
+	    $(PYTHON) tools/check-exports.py --readelf $(READELF) --allow-needed libgcc_s.so.1,libc.so.6,ld-linux.so.2 --hmi-size 128 \
+	        out/host32/vulkan.nvidia.so; \
+	fi
+else
 check: out/android/vulkan.nvidia.so out/android32/vulkan.nvidia.so out/host/vulkan.nvidia.so \
        out/host32/vulkan.nvidia.so tools/check-exports.py
 	$(PYTHON) tools/check-exports.py --readelf $(READELF) --allow-needed liblog.so,libdl.so,libc.so \
@@ -226,6 +286,7 @@ check: out/android/vulkan.nvidia.so out/android32/vulkan.nvidia.so out/host/vulk
 	    out/host32/vulkan.nvidia.so
 	$(PYTHON) tools/check-exports.py --readelf $(READELF) --allow-needed libc.so.6,ld-linux-x86-64.so.2 \
 	    out/host/vulkan.nvidia.so
+endif
 
 # Real GPU, real pixels. Headless: no X11/Wayland involved.
 # Exported sync_fds must cover the work before them (egl/FENCE-CONTRACT.md §3.5 is the defect D1, §6a the invariant).
