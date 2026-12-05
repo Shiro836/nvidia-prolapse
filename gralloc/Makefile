@@ -20,11 +20,9 @@ NDK_CC32 ?= $(NDK_BIN)/i686-linux-android33-clang
 READELF  ?= $(NDK_BIN)/llvm-readelf
 HOST_CC  ?= gcc
 CARGO    ?= cargo
-BACKEND  ?= rust
 MINIGBM  ?= ../build/minigbm
 
 SONAME   := libgbm_mesa_wrapper.so
-SRC      := nvidia_gbm_wrapper.c
 HDRS     := include/gbm_mesa_wrapper.h include/gbm_mesa_wrapper_map_flags.h include/gbm_mesa_wrapper_layout.h include/gbm_mesa_wrapper_alloc_flags.h
 RUST_TARGET_DIR := out/rust-target
 RUST_SRCS := Cargo.toml build.rs libgbm_mesa_wrapper.ver $(wildcard src/*.rs) \
@@ -36,19 +34,6 @@ WARN     := -Wall -Wextra -Werror
 # checkout path, e.g. the repo and packaging/arch/src/ (the package build).
 HERE       := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 PREFIX_MAP := -ffile-prefix-map=$(HERE)=gralloc
-COMMON   := -std=c11 -O2 -g $(PREFIX_MAP) -fPIC -fvisibility=hidden $(WARN) -Iinclude
-# -z nodelete: minigbm dlclose()s the wrapper when its driver object dies;
-# the process-wide VkDevice must not be unloaded under live dma-bufs.
-LDCOMMON := -shared -Wl,-soname,$(SONAME) -Wl,-z,defs -Wl,-z,nodelete
-
-# host: Vulkan headers from /usr/include/vulkan, drm_fourcc.h from libdrm
-HOST_CFLAGS  := $(COMMON) -I/usr/include/libdrm
-HOST_LDLIBS  := -ldl -lpthread
-# android: Vulkan + <drm/drm_fourcc.h> + <linux/dma-buf.h> from the NDK sysroot.
-# _FILE_OFFSET_BITS=64: on ILP32 bionic this makes lseek/mmap take 64-bit offsets
-# (dma-buf sizes are measured with lseek(SEEK_END)); a no-op on 64-bit.
-ANDROID_CFLAGS := $(COMMON) -D_FILE_OFFSET_BITS=64
-ANDROID_LDLIBS := -llog -ldl
 
 # bionic libraries the Android build may depend on; the ICD and libnvglibc
 # are dlopen()ed at run time, never DT_NEEDED
@@ -60,23 +45,6 @@ host: out/host/$(SONAME)
 android: out/android/$(SONAME)
 android32: out/android32/$(SONAME)
 
-ifeq ($(BACKEND),c)
-out/host/$(SONAME): $(SRC) $(HDRS) Makefile
-	@mkdir -p $(@D)
-	$(HOST_CC) $(HOST_CFLAGS) $(LDCOMMON) -o $@ $(SRC) $(HOST_LDLIBS)
-
-out/android/$(SONAME): $(SRC) $(HDRS) Makefile
-	@mkdir -p $(@D)
-	$(NDK_CC) $(ANDROID_CFLAGS) $(LDCOMMON) -o $@ $(SRC) $(ANDROID_LDLIBS)
-
-out/android32/$(SONAME): $(SRC) $(HDRS) Makefile
-	@mkdir -p $(@D)
-	$(NDK_CC32) $(ANDROID_CFLAGS) $(LDCOMMON) -o $@ $(SRC) $(ANDROID_LDLIBS)
-
-out/host32/$(SONAME): $(SRC) $(HDRS) Makefile
-	@mkdir -p $(@D)
-	$(HOST_CC) -m32 -D_FILE_OFFSET_BITS=64 $(HOST_CFLAGS) $(LDCOMMON) -o $@ $(SRC) $(HOST_LDLIBS)
-else
 out/host/$(SONAME): $(RUST_SRCS) Makefile
 	@mkdir -p $(@D)
 	$(CARGO) build --offline --locked --release -p gralloc --manifest-path ../Cargo.toml --target-dir $(RUST_TARGET_DIR)
@@ -103,7 +71,6 @@ out/host32/$(SONAME): $(RUST_SRCS) Makefile
 	    $(CARGO) build --offline --locked --release -p gralloc --manifest-path ../Cargo.toml \
 	    --target i686-unknown-linux-gnu --target-dir $(RUST_TARGET_DIR)
 	cp -f $(RUST_TARGET_DIR)/i686-unknown-linux-gnu/release/$(SONAME) $@
-endif
 
 out/host/alloc-test: test/alloc-test.c $(HDRS) Makefile
 	@mkdir -p $(@D)
@@ -123,7 +90,7 @@ out/host32/lock-test: test/lock-test.c $(HDRS) Makefile
 test: out/host/$(SONAME) out/host/alloc-test out/host/lock-test
 	DISPLAY= WAYLAND_DISPLAY= ./out/host/alloc-test ./out/host/$(SONAME)
 	DISPLAY= WAYLAND_DISPLAY= ./out/host/lock-test ./out/host/$(SONAME)
-	@if [ "$(BACKEND)" = "c" ] || rustup target list --installed | grep -qx i686-unknown-linux-gnu; then \
+	@if rustup target list --installed | grep -qx i686-unknown-linux-gnu; then \
 	    $(MAKE) out/host32/$(SONAME) out/host32/lock-test && \
 	    DISPLAY= WAYLAND_DISPLAY= ./out/host32/lock-test ./out/host32/$(SONAME); \
 	else \
