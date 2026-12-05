@@ -33,7 +33,7 @@ bool nvrm_mesa_disk_cache_build_id_hex(void *fn, char out[BLAKE3_HEX_LEN]);
 bool nvrm_mesa_disk_cache_path_init_failed(const struct disk_cache *cache);
 
 /* util/u_queue.h */
-bool nvrm_mesa_util_queue_is_initialized(const struct util_queue *queue);
+bool nvrm_mesa_util_queue_is_initialized(struct util_queue *queue);
 void nvrm_mesa_util_queue_fence_init(struct util_queue_fence *fence);
 void nvrm_mesa_util_queue_fence_destroy(struct util_queue_fence *fence);
 void nvrm_mesa_util_queue_fence_wait(struct util_queue_fence *fence);

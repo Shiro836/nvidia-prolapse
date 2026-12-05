@@ -22295,7 +22295,7 @@ unsafe extern "C" {
     pub fn nvrm_mesa_disk_cache_path_init_failed(cache: *const disk_cache) -> bool;
 }
 unsafe extern "C" {
-    pub fn nvrm_mesa_util_queue_is_initialized(queue: *const util_queue) -> bool;
+    pub fn nvrm_mesa_util_queue_is_initialized(queue: *mut util_queue) -> bool;
 }
 unsafe extern "C" {
     pub fn nvrm_mesa_util_queue_fence_init(fence: *mut util_queue_fence);

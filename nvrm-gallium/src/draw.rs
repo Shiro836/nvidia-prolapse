@@ -599,9 +599,11 @@ fn set_user_drv_cb(
     let nwords = usize_from_u32(size_b / 4);
     // SAFETY: `cb.user_buffer` holds at least `size_b` readable bytes.
     let bytes = unsafe { core::slice::from_raw_parts(cb.user_buffer.cast::<u8>(), nwords * 4) };
-    let mut words = Vec::with_capacity(nwords);
-    for &chunk in bytes.as_chunks::<4>().0 {
-        words.push(u32::from_ne_bytes(chunk));
+    for (dst, &chunk) in ctx.drv_cb_scratch[..nwords]
+        .iter_mut()
+        .zip(bytes.as_chunks::<4>().0)
+    {
+        *dst = u32::from_ne_bytes(chunk);
     }
     let mut push = ctx.push_begin(drv_cb_load_dw(size_b));
     let target = DrvCbTarget {
@@ -615,7 +617,7 @@ fn set_user_drv_cb(
         target,
         &mut ctx.drv_cb_uniforms[gi],
         &mut ctx.drv_cb_uniforms_valid_dw[gi],
-        &words,
+        &ctx.drv_cb_scratch[..nwords],
         &mut ctx.cb_diff_runs,
     );
     ctx.push_end(push);

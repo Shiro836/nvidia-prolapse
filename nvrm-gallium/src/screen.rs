@@ -376,7 +376,7 @@ fn init_compute_caps(screen: &mut NvrmScreen) {
 
 fn destroy_screen_inner(mut screen: Box<NvrmScreen>) {
     // SAFETY: `compile_queue` is valid; destroy compile workers first before RM teardown.
-    if unsafe { nvrm_mesa_util_queue_is_initialized(&raw const screen.compile_queue) } {
+    if unsafe { nvrm_mesa_util_queue_is_initialized(&raw mut screen.compile_queue) } {
         // SAFETY: initialized queue destroyed once on screen teardown.
         unsafe { util_queue_destroy(&raw mut screen.compile_queue) };
     }
