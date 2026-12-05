@@ -17083,10 +17083,66 @@
   {
    "path": "build/rm-abi-stability/subcontext/615.78.08/provenance.json",
    "sha256": "b2b4d0d6a11dc9149fb6278d5e77f476e21e47e6b9496f153bc53908e269fb42"
+  },
+  {
+   "path": "rm/tools/profiles/580.196.11/probe.tsv",
+   "sha256": "788f8d23e3c66a106164e793efcadac8bbab6b8e253a214a4eeb7a652a27c1a2"
+  },
+  {
+   "path": "rm/tools/profiles/580.196.11/meta.json",
+   "sha256": "2758ecd9a0cd0b0e01ea1bb2d80a61a703c00b329dfc72ccb23b52d668f03e78"
+  },
+  {
+   "path": "rm/tools/profiles/595.112.13/probe.tsv",
+   "sha256": "a310de5650e22380e043cd990420f79cef7a6ac41ed6561b28a951622af85b54"
+  },
+  {
+   "path": "rm/tools/profiles/595.112.13/meta.json",
+   "sha256": "596d1115a36afd5e218e8c30a07ef008f69bb289fa76e8ac5efa3c5acb10a0b2"
+  },
+  {
+   "path": "rm/tools/profiles/620.70.06/probe.tsv",
+   "sha256": "f247350562014519e1d171f51a28f3c404491283bee6a6f3ab649effb9511c12"
+  },
+  {
+   "path": "rm/tools/profiles/620.70.06/meta.json",
+   "sha256": "bef4e6185eb8de3547bcefcaf4bf666e0b0fb6f33cba848d9046852a355d3028"
+  },
+  {
+   "path": "rm/tools/profiles/620.70.10/probe.tsv",
+   "sha256": "f247350562014519e1d171f51a28f3c404491283bee6a6f3ab649effb9511c12"
+  },
+  {
+   "path": "rm/tools/profiles/620.70.10/meta.json",
+   "sha256": "fb27d0de9bc3730723a3361a182a46b4ae4f8324f013c4486ab02ecf69677c30"
+  },
+  {
+   "path": "rm/tools/profiles/620.73.04/probe.tsv",
+   "sha256": "f247350562014519e1d171f51a28f3c404491283bee6a6f3ab649effb9511c12"
+  },
+  {
+   "path": "rm/tools/profiles/620.73.04/meta.json",
+   "sha256": "7c34f8b480de3cc85562b93ddef90ca087e0b5b672a9a82893d085417eaaf467"
+  },
+  {
+   "path": "rm/tools/profiles/620.85.02/probe.tsv",
+   "sha256": "f247350562014519e1d171f51a28f3c404491283bee6a6f3ab649effb9511c12"
+  },
+  {
+   "path": "rm/tools/profiles/620.85.02/meta.json",
+   "sha256": "dfb8a2ef4dfb2c32a4f2e896b7b8db229a924b7f3908b1868f3538ae97041c9c"
+  },
+  {
+   "path": "rm/tools/profiles/621.73.03/probe.tsv",
+   "sha256": "f247350562014519e1d171f51a28f3c404491283bee6a6f3ab649effb9511c12"
+  },
+  {
+   "path": "rm/tools/profiles/621.73.03/meta.json",
+   "sha256": "976732191e3270d82b882d4969b96deebf6adbb6a0a386801b26bbe3d746ee01"
   }
  ],
- "exact_tags": 335,
- "profiles": 21,
- "layouts": 91,
+ "exact_tags": 342,
+ "profiles": 22,
+ "layouts": 93,
  "authority": "Independent C public-header probes, m32/m64. No closed-core semantics inferred. No pre515 missing struct inferred."
 }

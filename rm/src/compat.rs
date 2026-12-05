@@ -574,7 +574,7 @@ mod tests {
         }
         assert_eq!(
             (present, size_only, with_range, with_wc),
-            (90, 2, 88, 57),
+            (97, 2, 95, 64),
             "update only after rerunning the exact-tag static BAR1 C oracle"
         );
     }
@@ -923,7 +923,7 @@ mod tests {
             assert_eq!(wire.bytes, [0x22, 0, 0, 0, 10, 0, 0, 0], "{version}");
             checked += 1;
         }
-        assert_eq!(checked, 225);
+        assert_eq!(checked, 232);
     }
     #[test]
     fn cpu_unmap_cookie_preserves_full_width_and_public_status_offset() {
@@ -962,7 +962,7 @@ mod tests {
             checked += 1;
         }
         assert_eq!(
-            checked, 225,
+            checked, 232,
             "update only after running the exact-tag C oracle"
         );
     }
@@ -1106,21 +1106,21 @@ mod tests {
             fences += usize::from(crate::fences::validate_compat(c).is_ok());
         }
         if !cfg!(miri) {
-            assert_eq!(clients, 225);
-            assert_eq!(external, 225);
-            assert_eq!(fences, 137);
+            assert_eq!(clients, 232);
+            assert_eq!(external, 232);
+            assert_eq!(fences, 144);
         }
     }
     #[test]
     fn exact_membership_and_unknown_version_are_distinct() {
-        assert_eq!(data::VERSIONS.len(), 335);
+        assert_eq!(data::VERSIONS.len(), 342);
         let client_abi = releases()
             .filter(|v| Compat::for_version(v).unwrap().require_client_abi().is_ok())
             .count();
         if cfg!(miri) {
             assert!(client_abi > 0);
         } else {
-            assert_eq!(client_abi, 225);
+            assert_eq!(client_abi, 232);
         }
         assert!(Compat::for_version("580.94.13").is_ok());
         assert!(Compat::for_version("580.94.14").is_err());
@@ -1139,13 +1139,72 @@ mod tests {
         );
         // Published OGKM releases probed like every other tag; each must
         // resolve to its measured profile, not to a neighbour's.
-        for version in ["580.196.07", "595.44.16", "595.112.07", "615.71.10"] {
+        for version in [
+            "580.196.07",
+            "580.196.11",
+            "595.44.16",
+            "595.112.07",
+            "595.112.13",
+            "615.71.10",
+            "620.70.06",
+            "620.70.10",
+            "620.73.04",
+            "620.85.02",
+            "621.73.03",
+        ] {
             assert!(
                 Compat::for_version(version)
                     .unwrap()
                     .require_client_abi()
                     .is_ok()
             );
+        }
+    }
+    #[test]
+    fn r620_channel_requests_zero_reserved_handles() {
+        for version in [
+            "620.70.06",
+            "620.70.10",
+            "620.73.04",
+            "620.85.02",
+            "621.73.03",
+        ] {
+            let compat = Compat::for_version(version).unwrap();
+            let group = abi::ChannelGroup {
+                flags: 0x1234_5678,
+                ..Default::default()
+            };
+            let wire = compat
+                .pack("NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS", &group)
+                .unwrap();
+            assert_eq!(wire.bytes.len(), 32, "{version}");
+            assert_eq!(&wire.bytes[24..28], &[0; 4], "{version} reserved2");
+            assert_eq!(
+                &wire.bytes[28..32],
+                &group.flags.to_ne_bytes(),
+                "{version} internalFlags"
+            );
+            let mut decoded_group = abi::ChannelGroup::default();
+            wire.unpack(&mut decoded_group).unwrap();
+            assert_eq!(decoded_group.flags, group.flags, "{version}");
+
+            let context = abi::ContextShare {
+                subcontext: 7,
+                ..Default::default()
+            };
+            let wire = compat
+                .pack("NV_CTXSHARE_ALLOCATION_PARAMETERS", &context)
+                .unwrap();
+            assert_eq!(wire.bytes.len(), 16, "{version}");
+            assert_eq!(
+                &wire.bytes[8..12],
+                &context.subcontext.to_ne_bytes(),
+                "{version} subctxId"
+            );
+            assert_eq!(&wire.bytes[12..16], &[0; 4], "{version} reserved");
+            let mut decoded_context = abi::ContextShare::default();
+            wire.unpack(&mut decoded_context).unwrap();
+            assert_eq!(decoded_context.subcontext, context.subcontext, "{version}");
         }
     }
     #[test]

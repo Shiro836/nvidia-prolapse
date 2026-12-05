@@ -1,0 +1,8 @@
+{
+  "tag": "620.70.06",
+  "ogkm_commit": "e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9",
+  "probe_tsv_sha256": "f247350562014519e1d171f51a28f3c404491283bee6a6f3ab649effb9511c12",
+  "abicheck": "m32==m64",
+  "structs": 76,
+  "constants": 203
+}
