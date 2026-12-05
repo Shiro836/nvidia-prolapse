@@ -52,12 +52,6 @@ def setup_run(command, args, **kwargs):
     else:
         run(command, **kwargs)
 
-def apply(patch):
-    reverse = subprocess.run(["git", "-C", str(SOURCE), "apply", "--reverse", "--check", str(patch)], capture_output=True)
-    if reverse.returncode:
-        run(["git", "-C", SOURCE, "apply", "--check", patch])
-        run(["git", "-C", SOURCE, "apply", patch])
-
 def host_dependencies(download):
     """Host-only tools: verify archive hashes before local extraction."""
     archives = DEPS / "downloads"
@@ -658,15 +652,10 @@ def prepare_nvk_source(download):
     stamp = SOURCE / ".nv-prepared"
     if stamp.exists():
         stamp.unlink()
-    patches = NVK_PATCH_LIST
-    # Patches touching the same file only reverse-check on top of the stack:
-    # unwind the applied ones newest first, then apply the whole stack in order.
-    for patch in reversed(patches):
-        if subprocess.run(["git", "-C", str(SOURCE), "apply", "--reverse", "--check", str(patch)],
-                          capture_output=True).returncode == 0:
-            run(["git", "-C", SOURCE, "apply", "--reverse", patch])
-    for patch in patches:
-        apply(patch)
+    run(["git", "-C", SOURCE, "reset", "-q", "--hard", PIN])
+    run(["git", "-C", SOURCE, "clean", "-qfdx", "-e", "subprojects/packagecache"])
+    for patch in NVK_PATCH_LIST:
+        run(["git", "-C", SOURCE, "apply", patch])
     rm_source = SOURCE / "src/nouveau/vulkan/nvkmd/rm"
     shutil.rmtree(rm_source, ignore_errors=True)
     rm_source.mkdir(parents=True)
