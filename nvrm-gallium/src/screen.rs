@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Gallium `pipe_screen` implementation (`nvrm_screen.c`): RM device open, caps,
+//! Gallium `pipe_screen` implementation: RM device open, caps,
 //! format support, fences, shader compile queue, and channel initialization.
 
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};

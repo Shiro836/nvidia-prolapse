@@ -37,9 +37,9 @@ def run(command, **kwargs):
 # against the stored coredata.dat / cmd_line.txt before re-reading meson_options.txt, failing with
 # "Unknown option". Drop the stored configuration when either mismatches so setup runs fresh in place
 # while keeping compiled objects and build dir contents.
-REMOVED_MESON_OPTIONS = ("nvk-rm-backend",)
+REMOVED_MESON_OPTIONS = ("nvk-rm-backend", "nvrm-backend")
 REQUIRED_MESON_OPTIONS = ("nvk-rm-rust-lib",)
-GL_REQUIRED_MESON_OPTIONS = REQUIRED_MESON_OPTIONS + ("nvrm-backend", "nvrm-rust-lib")
+GL_REQUIRED_MESON_OPTIONS = REQUIRED_MESON_OPTIONS + ("nvrm-rust-lib",)
 
 def drop_removed_options(build, required=REQUIRED_MESON_OPTIONS):
     private = Path(build) / "meson-private"
@@ -371,10 +371,8 @@ def build_nvrm_gallium(target, rust_profile, env):
     return archive
 
 def nvrm_backend_options(target, args, env):
-    if args.nvrm_backend == "c":
-        return ["-Dnvrm-backend=c", "-Dnvrm-rust-lib="]
     archive = build_nvrm_gallium(target, args.rust_profile, env)
-    return ["-Dnvrm-backend=rust", f"-Dnvrm-rust-lib={archive}"]
+    return [f"-Dnvrm-rust-lib={archive}"]
 # Android: distinct library names so the image's own Mesa (libEGL_mesa.so,
 # libGLESv*_mesa.so, libgallium_dri.so in /vendor/lib*/egl and /vendor/lib*)
 # is never shadowed: ro.hardware.egl=nvrm selects these.
@@ -484,12 +482,11 @@ def build_gl_host(args, env):
     setup_run(setup + options + ["--wrap-mode=" + ("default" if args.download_deps else "nodownload")], args, env=env)
     cc_launcher.record(GL_BUILD)
     run(["ninja", "-C", GL_BUILD, "-j", args.j, *ninja_load()], env=env)
-    if args.nvrm_backend == "rust":
-        run([sys.executable, ROOT / "mesa/gen-nvrm-bindings.py", "--check", "--target", "host", "--build", GL_BUILD])
+    run([sys.executable, ROOT / "mesa/gen-nvrm-bindings.py", "--check", "--target", "host", "--build", GL_BUILD])
     for name in ("src/egl/libEGL.so.1", "src/mesa/glapi/es2api/libGLESv2.so.2"):
         if not (GL_BUILD / name).exists():
             raise SystemExit(f"Missing {GL_BUILD / name} after the build")
-    print(f"Built nvrm host GL ({args.nvrm_backend}, Rust {args.rust_profile}): {GL_BUILD}")
+    print(f"Built nvrm host GL (Rust {args.rust_profile}): {GL_BUILD}")
 
 def build_gl_android(args, env, target):
     """platform_android EGL + GLES1/2 with u_gralloc (cros backend via the
@@ -545,8 +542,7 @@ def build_gl_android(args, env, target):
     setup_run(setup + options + ["--wrap-mode=" + ("default" if args.download_deps else "nodownload")], args, env=target_env)
     cc_launcher.record(build)
     run(["ninja", "-C", build, *GL_ANDROID_ARTIFACTS, "-j", args.j, *ninja_load()], env=target_env)
-    if args.nvrm_backend == "rust":
-        run([sys.executable, ROOT / "mesa/gen-nvrm-bindings.py", "--check", "--target", target, "--build", build])
+    run([sys.executable, ROOT / "mesa/gen-nvrm-bindings.py", "--check", "--target", target, "--build", build])
     for name in GL_ANDROID_ARTIFACTS:
         if not (build / name).is_file():
             raise SystemExit(f"Missing {build / name} after the build")
@@ -582,8 +578,6 @@ def main():
                         help="build the nvrm gallium GL/GLES driver from its own Mesa worktree into "
                              "build/nvrm-<target> (--target both = android + android32); NVK trees "
                              "are not touched")
-    parser.add_argument("--nvrm-backend", choices=("rust", "c"), default="rust",
-                        help="temporary toggle for A/B differential verification of the nvrm Gallium driver")
     prep = parser.add_mutually_exclusive_group()
     prep.add_argument("--prepare-only", action="store_true",
                       help="apply the patch stack to the Mesa worktree (NVK, or nvrm's with --gl) and stop")

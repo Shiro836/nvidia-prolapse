@@ -1423,7 +1423,20 @@ extern "C" fn context_destroy_cb(pctx: *mut pipe_context) {
     });
 }
 
-fn alloc_context_box() -> Box<NvrmContext> {
+struct ZeroedGalliumState {
+    base: pipe_context,
+    fb: pipe_framebuffer_state,
+    viewport: pipe_viewport_state,
+    scissor: pipe_scissor_state,
+    blend_color: pipe_blend_color,
+    stencil_ref: pipe_stencil_ref,
+    cb: [[pipe_constant_buffer; MAX_CBUFS]; NUM_SHADER_STAGES],
+    ssbo: [[pipe_shader_buffer; MAX_SSBOS]; NUM_SHADER_STAGES],
+    vb: [pipe_vertex_buffer; usize_from_u32(PIPE_MAX_ATTRIBS)],
+    images: [[nvrm_sys::pipe_image_view; MAX_IMAGES]; NUM_SHADER_STAGES],
+}
+
+fn zeroed_gallium_state() -> ZeroedGalliumState {
     // SAFETY: zero-initializing plain C Gallium structs before setting fields.
     let base = unsafe { MaybeUninit::<pipe_context>::zeroed().assume_init() };
     // SAFETY: zero-initializing plain C framebuffer state.
@@ -1455,6 +1468,33 @@ fn alloc_context_box() -> Box<NvrmContext> {
         MaybeUninit::<[[nvrm_sys::pipe_image_view; MAX_IMAGES]; NUM_SHADER_STAGES]>::zeroed()
             .assume_init()
     };
+    ZeroedGalliumState {
+        base,
+        fb,
+        viewport,
+        scissor,
+        blend_color,
+        stencil_ref,
+        cb,
+        ssbo,
+        vb,
+        images,
+    }
+}
+
+fn alloc_context_box() -> Box<NvrmContext> {
+    let ZeroedGalliumState {
+        base,
+        fb,
+        viewport,
+        scissor,
+        blend_color,
+        stencil_ref,
+        cb,
+        ssbo,
+        vb,
+        images,
+    } = zeroed_gallium_state();
 
     Box::new(NvrmContext {
         base,

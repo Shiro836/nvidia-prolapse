@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Mesa `mme_builder` implementation of [`nvrm_logic::mme::MmeEmitter`] (`nvrm_mme.c`
-//! backend without any C glue).
+//! Mesa `mme_builder` implementation of [`nvrm_logic::mme::MmeEmitter`].
 
 use core::mem::MaybeUninit;
 

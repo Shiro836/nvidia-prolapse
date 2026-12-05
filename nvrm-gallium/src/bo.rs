@@ -112,7 +112,7 @@ pub(crate) struct BoCacheEntry {
     pub(crate) token: u64,
 }
 
-/// Bounded age-ordered recycle cache for transient GPU buffers (`nvrm_resource.c`).
+/// Bounded age-ordered recycle cache for transient GPU buffers.
 #[derive(Default)]
 pub(crate) struct BoCache {
     pub(crate) entries: VecDeque<BoCacheEntry>,
@@ -127,7 +127,7 @@ pub(crate) struct PendingShaderFree {
     pub(crate) token: u64,
 }
 
-/// Contiguous 4 GiB VRAM shader arena backed on demand (`nvk_mem_arena`, `nvrm_screen.c`).
+/// Contiguous 4 GiB VRAM shader arena backed on demand (`nvk_mem_arena` layout).
 pub(crate) struct ShaderArena {
     pub(crate) base: u64,
     pub(crate) committed: u64,

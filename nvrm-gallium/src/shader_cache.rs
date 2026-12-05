@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Process-wide in-memory NAK shader cache backed by Mesa's `disk_cache`
-//! (`nvrm_shader_cache.c`).
+//! Process-wide in-memory NAK shader cache backed by Mesa's `disk_cache`.
 
 use core::mem::{MaybeUninit, size_of};
 use std::collections::HashMap;

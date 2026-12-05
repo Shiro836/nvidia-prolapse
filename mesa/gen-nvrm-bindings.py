@@ -170,10 +170,7 @@ def nvrm_flags(build):
     if not database.exists():
         return None
     for entry in json.loads(database.read_text()):
-        if entry["file"].endswith((
-            "src/gallium/drivers/nvrm/nvrm_mesa_glue.c",
-            "src/gallium/drivers/nvrm/nvrm_screen.c",
-        )):
+        if entry["file"].endswith("src/gallium/drivers/nvrm/nvrm_mesa_glue.c"):
             break
     else:
         sys.exit(f"gen-nvrm-bindings: nvrm source file is not in {database}")

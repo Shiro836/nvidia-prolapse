@@ -32,20 +32,12 @@ index 93a60e3047b91efb89394fddacacf927009f26d6..4b8bd2ea5b16557265c2db1b4ca23241
      'lima', 'llvmpipe', 'nouveau', 'panfrost', 'r300', 'r600', 'radeonsi',
      'rocket', 'softpipe', 'svga', 'tegra', 'v3d', 'vc4', 'virgl', 'zink',
    ],
-@@ -921,5 +922,20 @@ option(
+@@ -921,5 +922,12 @@ option(
    'nvk-rm-rust-lib',
    type : 'string',
    value : '',
    description : 'Path of the nvkmd backend over the Rust RM, the static library libnvkmd_rm.a.'
  )
-+
-+option(
-+  'nvrm-backend',
-+  type : 'combo',
-+  value : 'rust',
-+  choices : ['rust', 'c'],
-+  description : 'Implementation of the nvrm Gallium driver.'
-+)
 +
 +option(
 +  'nvrm-rust-lib',
@@ -142,7 +134,7 @@ index c526ffef4a1ba7680eece261ee1db649aa8cdba6..17359f20bc29b5663f2bd95a0e544b32
    gallium_dri_ld_args += [cc.get_supported_link_arguments('-Wl,--no-error-rwx-segments')]
  endif
  
-+if with_gallium_nvrm and get_option('nvrm-backend') == 'rust'
++if with_gallium_nvrm
 +  gallium_dri_link_depends += [get_option('nvrm-rust-lib')]
 +endif
 +

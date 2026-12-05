@@ -35,7 +35,7 @@ pub struct ChannelInitInfo {
     pub zero_page_va: u64,
 }
 
-/// Emits the I2M zeroing sequence for the 4 KiB VRAM zero page (`nvrm_screen.c`).
+/// Emits the I2M zeroing sequence for the 4 KiB VRAM zero page.
 pub fn emit_zero_page_i2m(p: &mut impl PushSink, zero_page_va: u64) {
     p.mthd(
         SUBC_3D,
@@ -47,7 +47,7 @@ pub fn emit_zero_page_i2m(p: &mut impl PushSink, zero_page_va: u64) {
     p.non_inc_repeat(SUBC_3D, g3d::LOAD_INLINE_DATA, 0, 4096 / 4);
 }
 
-/// Emits compute subchannel initialization (`nvk_push_dispatch_state_init`, `nvrm_compute.c`).
+/// Emits compute subchannel initialization (`nvk_push_dispatch_state_init`).
 pub fn emit_compute_init(p: &mut impl PushSink, info: &ChannelInitInfo) {
     p.mthd(
         SUBC_COMPUTE,
@@ -279,7 +279,7 @@ fn emit_3d_init_tail_state(p: &mut impl PushSink, info: &ChannelInitInfo) {
     p.immd(SUBC_3D, g3d::SET_GLOBAL_BASE_INSTANCE_INDEX, 0);
 }
 
-/// Emits 3D, copy, compute, and MME channel initialization (`nvrm_push_3d_init`, `nvrm_screen.c`).
+/// Emits 3D, copy, compute, and MME channel initialization.
 pub fn emit_3d_init(p: &mut impl PushSink, info: &ChannelInitInfo, mme_macros: [&[u32]; 6]) {
     p.mthd(SUBC_3D, g3d::SET_OBJECT, &[u32::from(info.cls_eng3d)]);
     p.mthd(SUBC_COPY, copy::SET_OBJECT, &[u32::from(info.cls_copy)]);
@@ -486,7 +486,7 @@ fn emit_copy_tiled_side(
     Some(())
 }
 
-/// Emits one layer/slice of a copy-engine rectangle (`nouveau_copy_rect`, `nvrm_copy.c`).
+/// Emits one layer/slice of a copy-engine rectangle (`nouveau_copy_rect`).
 pub fn emit_copy_rect_layer(p: &mut impl PushSink, req: &CopyRectLayer<'_>) -> Option<()> {
     let has_remap = req.remap.is_some();
     let (src_scale, dst_scale) = if has_remap {
@@ -775,7 +775,7 @@ pub struct DrvCbTarget {
 }
 
 /// Emits `LOAD_CONSTANT_BUFFER` for changed dword runs in a graphics stage's driver cbuf
-/// (`nvrm_drv_cb_load`, `nvrm_draw.c`).
+/// Emits differential inline loads into a stage's driver constant buffer.
 pub fn emit_drv_cb_load(
     p: &mut impl PushSink,
     target: DrvCbTarget,
@@ -850,7 +850,7 @@ pub fn emit_cbuf_bind(p: &mut impl PushSink, group: u32, slot: u32, addr_size: O
 
 // ---- Reports, conditional render & stream-out -------------------------------
 
-/// Emits a `SET_REPORT_SEMAPHORE` report-only write (`nvrm_report`, `nvrm_query.c`).
+/// Emits a `SET_REPORT_SEMAPHORE` report-only write.
 pub fn emit_report_semaphore(
     p: &mut impl PushSink,
     addr: u64,

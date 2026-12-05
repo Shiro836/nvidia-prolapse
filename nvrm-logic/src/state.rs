@@ -771,7 +771,7 @@ pub fn standard_sample_positions_words(samples: u32) -> Option<[u32; 4]> {
     Some(words)
 }
 
-/// Gallium `pipe_texture_target` -> `nil_image_dim` (`nvrm_resource.c`).
+/// Maps a Gallium `pipe_texture_target` to a NIL `nil_image_dim`.
 #[inline]
 #[must_use]
 pub const fn image_dim_for_target(target: pipe_texture_target) -> nil_image_dim {
@@ -1095,7 +1095,7 @@ struct TexSlotEntry {
 
 /// Per-batch deduplicating allocator for paired `(TIC, TSC)` entries in the texture pools.
 ///
-/// Mirrors `nvrm_tex_slot` / `nvrm_tex_pool_write` in `nvrm_texture.c`: FNV-1a open-addressed
+/// FNV-1a open-addressed TIC/TSC descriptor deduplication table for the active pool batch.
 /// hash table cleared by generation bump whenever the batch ring rotates.
 #[derive(Debug)]
 pub struct TexSlotTable {
@@ -1318,7 +1318,7 @@ impl SeqTokenRing {
     }
 
     /// Returns the token for `seq`, clamping evicted sequences to the oldest live slot
-    /// (matching `nvrm_seq_token` in `nvrm_context.c`).
+    /// Looks up the submission token covering `seq`, clamping evicted entries to the oldest tracked flush.
     #[inline]
     #[must_use]
     pub fn lookup(&self, current_flush_seq: u64, mut seq: u64) -> u64 {
@@ -1397,7 +1397,7 @@ impl DescTable {
 
 // ---- Shader cache value v1 codec & Android code_cache path ------------------
 
-/// `disk_cache` driver flags (`nvrm_shader_cache_driver_flags`, `nvrm_shader_cache.c`).
+/// Computes Mesa `disk_cache` driver flags keying SM revision and NAK debug flags.
 #[inline]
 #[must_use]
 pub fn shader_cache_driver_flags(
@@ -1533,7 +1533,7 @@ pub struct CopyRemap {
 }
 
 impl CopyRemap {
-    /// Identity remap for `bpp` bytes per element (`nvrm_copy_remap_format`, `nvrm_copy.c`).
+    /// Identity copy-engine component remap for `bpp` bytes per element.
     #[must_use]
     pub fn for_format_bpp(src_bpp: u32, dst_bpp: u32, format_bpp: u32) -> Option<Self> {
         let comp_size = if format_bpp.is_multiple_of(3) {
@@ -1589,7 +1589,7 @@ pub fn copy_buffer_dw(size_b: u64) -> u32 {
     u32::try_from(chunks.saturating_mul(10)).unwrap_or(u32::MAX)
 }
 
-/// Computes `(dst_stride_b, dst_size_b)` for a 2D linear texture (`nvrm_resource.c`).
+/// Computes `(dst_stride_b, dst_size_b)` for a 2D linear texture.
 #[inline]
 #[must_use]
 pub fn linear_2d_layout(width: u32, height: u32, bpp: u32) -> (u32, u64) {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Pure Rust definitions of `nvrm`'s 6 MME macros (`nvrm_mme.c` / NVK `nvk_cmd_draw.c` and
+//! Pure Rust definitions of `nvrm`'s 6 MME macros (following NVK `nvk_cmd_draw.c` and
 //! `nvk_cmd_dispatch.c`), parameterized over [`MmeEmitter`].
 
 use nv_rm_core::conv::{const_u32_from_usize, high_u32, low_u32};
