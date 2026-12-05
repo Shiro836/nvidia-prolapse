@@ -1,31 +1,19 @@
 /* SPDX-License-Identifier: MIT
- * Host end-to-end test of the decoder core on the REAL nv_video backend (GNU build of
- * libnv_bionic_native) and the GPU, for every codec the Codec2 HAL advertises.
+ * Host end-to-end test of the Rust codec2 decoder wrapper on the REAL nv_video backend
+ * (GNU build of libnv_bionic_native) and the GPU, for every codec the Codec2 HAL advertises.
  *
  *   real_codec_test <h264|hevc|vp9|av1> <stream> <ref.raw|-> <w> <h> [pool buffers]
- *
- * Input framing is the nv_video contract: one IVF frame = one unit for VP9/AV1 (superframes
- * included; an IVF frame is an AV1 temporal unit), one Annex-B access unit = one unit for
- * H.264/HEVC (7.4.1.2.3 / 7.4.2.4.4; parameter sets in-band).
  *
  * Output targets, selected with REAL_MODE (default nv12):
  *   nv12  LINEAR NV12 dma-buf, pitch ALIGN(width, 256), CbCr at pitch*even(height)
  *   p010  LINEAR P010 dma-buf, same layout at 2 bytes/sample (10-bit pictures only)
  *   yv12  Android YV12 blocks, exactly the target the Codec2 component's CPU/ByteBuffer
- *         pool builds (media/c2/NvC2Component.cpp Component::Pool):
- *         Y stride ALIGN(width,16), Cr at Y stride*height, Cb after Cr, one dma-buf.
- *         The pool answers an NV12 picture with NV_VIDEO_FORMAT_YUV420P, as the component does.
- *
- * The picture is compared with an FFmpeg software-decoder reference (raw nv12 or p010le,
- * display order) in the display window; every input unit must be returned exactly once
- * (hidden/non-output units as empty), EOS last. REAL_EXPECT=<file> instead compares the
- * FNV-1a hash of every tightly packed output frame with one hex hash per line (the pinned
- * smoke reference for the release gate; produced from a run that passed the FFmpeg
- * comparison). Buffers come from /dev/dma_heap/system (sysmem, a foreign dma-buf).
+ *         pool builds: Y stride ALIGN(width,16), Cr at Y stride*height, Cb after Cr, one dma-buf.
  *
  * Exit: 0 PASS, 1 FAIL, 2 usage/environment, 77 codec or bit depth not supported by this GPU.
  */
-#include "nvc2_decoder.h"
+#include "nv_c2_core.h"
+#include "nv_video.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -40,8 +28,6 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
-
-using namespace nvc2;
 
 enum class Mode { NV12, P010, YV12 };
 
@@ -63,9 +49,6 @@ static std::vector<uint8_t> slurp(const char *p)
 
 static uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 
-/* NAL boundaries exactly as the backend's parser sees them (video/src/bits.rs
- * split_annexb): start code at `start` (including a leading zero when 00 00 00 01),
- * payload from `nal`. */
 struct Nal {
     size_t start, payload, end;
 };
@@ -91,9 +74,6 @@ static std::vector<Nal> split_annexb(const std::vector<uint8_t> &d)
     return out;
 }
 
-/* Access units per H.264 7.4.1.2.3 / H.265 7.4.2.4.4, same rule as video/src/bits.rs
- * access_units(): a unit starts at a parameter set / AUD / prefix SEI after a slice, or at
- * the first slice of a new picture. */
 static std::vector<std::pair<size_t, size_t>> access_units(const std::vector<uint8_t> &d, bool hevc)
 {
     std::vector<std::pair<size_t, size_t>> out;
@@ -119,7 +99,6 @@ static std::vector<std::pair<size_t, size_t>> access_units(const std::vector<uin
     return out;
 }
 
-/* Units of an IVF file: 32-byte DKIF header, then 12-byte frame headers. */
 static std::vector<std::pair<size_t, size_t>> ivf_units(const std::vector<uint8_t> &d)
 {
     std::vector<std::pair<size_t, size_t>> out;
@@ -134,7 +113,7 @@ static std::vector<std::pair<size_t, size_t>> ivf_units(const std::vector<uint8_
     return out;
 }
 
-struct HeapPool : OutputPool {
+struct HeapPool {
     struct Buf {
         int fd;
         size_t size;
@@ -142,7 +121,7 @@ struct HeapPool : OutputPool {
     };
     std::vector<Buf> bufs;
     Mode mode;
-    uint32_t w, h;          /* display size */
+    uint32_t w, h;
     uint32_t pitch, luma_rows, ys, cs, cr_off, cb_off;
     uint32_t block_w, block_h;
     size_t size;
@@ -183,46 +162,54 @@ struct HeapPool : OutputPool {
         }
         close(heap);
     }
-    int fetch(uint32_t fw, uint32_t fh, uint32_t format, OutputBuffer *out) override
+
+    static int fetch_cb(void *ud, uint32_t fw, uint32_t fh, uint32_t format, NvC2OutputBuffer *out)
     {
-        const uint32_t want = mode == Mode::P010 ? NV_VIDEO_FORMAT_P010 : NV_VIDEO_FORMAT_NV12;
-        if (format != want || fw > w || fh > h)
+        auto *p = static_cast<HeapPool *>(ud);
+        const uint32_t want = p->mode == Mode::P010 ? NV_VIDEO_FORMAT_P010 : NV_VIDEO_FORMAT_NV12;
+        if (format != want || fw > p->w || fh > p->h)
             return -EINVAL;
-        for (size_t i = 0; i < bufs.size(); i++)
-            if (!bufs[i].busy) {
-                bufs[i].busy = true;
-                *out = OutputBuffer{};
-                out->target.dmabuf_fd[0] = bufs[i].fd;
-                out->target.dmabuf_fd[1] = bufs[i].fd;
+        for (size_t i = 0; i < p->bufs.size(); i++) {
+            if (!p->bufs[i].busy) {
+                p->bufs[i].busy = true;
+                *out = NvC2OutputBuffer{};
+                out->target.dmabuf_fd[0] = p->bufs[i].fd;
+                out->target.dmabuf_fd[1] = p->bufs[i].fd;
                 out->target.modifier = 0;
                 out->target.acquire_fence_fd = -1;
+                out->target.cr_dmabuf_fd = -1;
                 out->cookie = i;
-                if (mode == Mode::YV12) {
-                    /* The component's target for a CPU/ByteBuffer client: three planes in one
-                     * dma-buf, YV12 order Y/Cr/Cb, NV_VIDEO_FORMAT_YUV420P. */
-                    out->target.cr_dmabuf_fd = bufs[i].fd;
+                if (p->mode == Mode::YV12) {
+                    out->target.cr_dmabuf_fd = p->bufs[i].fd;
                     out->target.offset[0] = 0;
-                    out->target.offset[1] = cb_off;
-                    out->target.cr_offset = cr_off;
-                    out->target.pitch[0] = ys;
-                    out->target.pitch[1] = cs;
-                    out->target.cr_pitch = cs;
+                    out->target.offset[1] = p->cb_off;
+                    out->target.cr_offset = p->cr_off;
+                    out->target.pitch[0] = p->ys;
+                    out->target.pitch[1] = p->cs;
+                    out->target.cr_pitch = p->cs;
                     out->target.format = NV_VIDEO_FORMAT_YUV420P;
-                    out->target.width = block_w;
-                    out->target.height = block_h;
+                    out->target.width = p->block_w;
+                    out->target.height = p->block_h;
                 } else {
                     out->target.offset[0] = 0;
-                    out->target.offset[1] = (uint64_t)pitch * luma_rows;
-                    out->target.pitch[0] = out->target.pitch[1] = pitch;
-                    out->target.format = mode == Mode::P010 ? NV_VIDEO_FORMAT_P010 : NV_VIDEO_FORMAT_NV12;
-                    out->target.width = w;
-                    out->target.height = h;
+                    out->target.offset[1] = (uint64_t)p->pitch * p->luma_rows;
+                    out->target.pitch[0] = out->target.pitch[1] = p->pitch;
+                    out->target.format = p->mode == Mode::P010 ? NV_VIDEO_FORMAT_P010 : NV_VIDEO_FORMAT_NV12;
+                    out->target.width = p->w;
+                    out->target.height = p->h;
                 }
                 return 0;
             }
+        }
         return -EAGAIN;
     }
-    void discard(const OutputBuffer &b) override { bufs[b.cookie].busy = false; }
+
+    static void discard_cb(void *ud, const NvC2OutputBuffer *b)
+    {
+        static_cast<HeapPool *>(ud)->bufs[b->cookie].busy = false;
+    }
+
+    NvC2PoolCallbacks callbacks() { return NvC2PoolCallbacks{this, &HeapPool::fetch_cb, &HeapPool::discard_cb}; }
 };
 
 static uint64_t fnv1a(const uint8_t *p, size_t n)
@@ -296,21 +283,21 @@ int main(int argc, char **argv)
         return 77;
     }
 
-    Config cfg;
+    NvC2DecoderConfig cfg{};
     cfg.codec = codec;
-    /* H.264/HEVC are coded in macroblock/CTU units: the session is sized for the padded size. */
     const bool annexb = codec == NV_VIDEO_CODEC_H264 || codec == NV_VIDEO_CODEC_HEVC;
     cfg.max_width = annexb ? align_up(w, 16) : w;
     cfg.max_height = annexb ? align_up(h, 16) : h;
     cfg.bit_depth = bit_depth;
     cfg.extra_output_slots = 0;
-    std::string err;
-    Decoder *d = Decoder::create(dev, cfg, &err);
+    char err[512] = "";
+    NvC2Decoder *d = nv_c2_decoder_create(dev, &cfg, nullptr, err, sizeof(err));
     if (!d) {
-        fprintf(stderr, "create: %s\n", err.c_str());
+        fprintf(stderr, "create: %s\n", err);
         return 2;
     }
     HeapPool pool(npool, mode, w, h);
+    const NvC2PoolCallbacks cbs = pool.callbacks();
 
     std::vector<std::pair<size_t, size_t>> units;
     if (codec == NV_VIDEO_CODEC_VP9 || codec == NV_VIDEO_CODEC_AV1) {
@@ -352,8 +339,9 @@ int main(int argc, char **argv)
     bool eos_seen = false, order_ok = true;
     std::vector<uint8_t> packed(ref_frame);
 
-    auto consume = [&](std::vector<Output> &outs) {
-        for (auto &o : outs) {
+    auto consume = [&](const NvC2Output *outs, size_t count) {
+        for (size_t k = 0; k < count; k++) {
+            const NvC2Output &o = outs[k];
             if (returned.count(o.index) || eos_seen)
                 order_ok = false;
             returned.insert(o.index);
@@ -365,12 +353,10 @@ int main(int argc, char **argv)
                 continue;
             }
             if (o.release_fence >= 0) {
-                struct pollfd p = {o.release_fence, POLLIN, 0};
-                if (poll(&p, 1, 2000) != 1) {
+                if (nv_c2_wait_fence(o.release_fence, 2000) != 0) {
                     fprintf(stderr, "copy fence timeout\n");
                     exit(1);
                 }
-                close(o.release_fence);
             }
             auto &b = pool.bufs[o.buffer.cookie];
             uint8_t *m = (uint8_t *)mmap(nullptr, b.size, PROT_READ, MAP_SHARED, b.fd, 0);
@@ -378,8 +364,6 @@ int main(int argc, char **argv)
                 perror("mmap");
                 exit(1);
             }
-            /* Repack the display window into tightly packed nv12 (or p010le) for the
-             * comparison and the pinned hash. */
             uint8_t *pk = packed.data();
             if (mode == Mode::YV12) {
                 for (uint32_t y = 0; y < h; y++)
@@ -436,60 +420,61 @@ int main(int argc, char **argv)
                 }
             }
             shown++;
-            b.busy = false; /* the "consumer" returns the buffer at once */
+            b.busy = false;
         }
-        outs.clear();
     };
 
-    std::vector<Output> outs;
-    /* EOS is its own empty input unit by default, as the Codec2 front sends it (a work item
-     * with the END_OF_STREAM flag and no buffer). REAL_EOS_ON_LAST=1 instead sets the flag on
-     * the last data unit, a separate backend path kept measurable. */
     const bool combined_eos = getenv("REAL_EOS_ON_LAST") != nullptr;
     for (size_t u = 0; u < units.size(); u++) {
         const uint8_t *p = stream.data() + units[u].first;
         const size_t len = units[u].second - units[u].first;
         const bool last = combined_eos && u + 1 == units.size();
         for (;;) {
-            Status st = d->queue(p, len, u, last, false, &pool, &outs);
-            consume(outs);
-            if (st == Status::Error) {
-                fprintf(stderr, "queue(unit %zu): %s\n", u, d->error().c_str());
+            const NvC2Output *outs = nullptr;
+            size_t count = 0;
+            int st = nv_c2_decoder_queue(d, p, len, u, last, false, &cbs, &outs, &count);
+            consume(outs, count);
+            if (st == NVC2_STATUS_ERROR) {
+                fprintf(stderr, "queue(unit %zu): %s\n", u, nv_c2_decoder_last_error(d));
                 return 2;
             }
-            if (st == Status::Ok)
+            if (st == NVC2_STATUS_OK)
                 break;
             agains++;
-            if (d->drain(&pool, &outs) == Status::Error) {
-                fprintf(stderr, "drain: %s\n", d->error().c_str());
+            if (nv_c2_decoder_drain(d, &cbs, &outs, &count) == NVC2_STATUS_ERROR) {
+                fprintf(stderr, "drain: %s\n", nv_c2_decoder_last_error(d));
                 return 2;
             }
-            consume(outs);
+            consume(outs, count);
         }
     }
     if (!combined_eos) {
-        Status st = d->queue(nullptr, 0, units.size(), true, false, &pool, &outs);
-        consume(outs);
-        if (st == Status::Error) {
-            fprintf(stderr, "queue(EOS): %s\n", d->error().c_str());
+        const NvC2Output *outs = nullptr;
+        size_t count = 0;
+        int st = nv_c2_decoder_queue(d, nullptr, 0, units.size(), true, false, &cbs, &outs, &count);
+        consume(outs, count);
+        if (st == NVC2_STATUS_ERROR) {
+            fprintf(stderr, "queue(EOS): %s\n", nv_c2_decoder_last_error(d));
             return 2;
         }
-        if (st == Status::Again)
+        if (st == NVC2_STATUS_AGAIN)
             agains++;
     }
     while (!eos_seen) {
-        if (d->drain(&pool, &outs) == Status::Error) {
-            fprintf(stderr, "drain: %s\n", d->error().c_str());
+        const NvC2Output *outs = nullptr;
+        size_t count = 0;
+        if (nv_c2_decoder_drain(d, &cbs, &outs, &count) == NVC2_STATUS_ERROR) {
+            fprintf(stderr, "drain: %s\n", nv_c2_decoder_last_error(d));
             return 2;
         }
-        bool none = outs.empty();
-        consume(outs);
+        bool none = count == 0;
+        consume(outs, count);
         if (none && !eos_seen) {
             fprintf(stderr, "stuck: EOS never returned\n");
             return 2;
         }
     }
-    delete d;
+    nv_c2_decoder_destroy(d);
     nv_video_device_close(dev);
     const char *mode_name = mode == Mode::YV12 ? "yv12" : mode == Mode::P010 ? "p010" : "nv12";
     const size_t want_frames = have_ref ? ref_frames : expect.size();

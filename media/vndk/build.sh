@@ -389,8 +389,15 @@ if has_stage service; then
           -I"$AV/codec2/components/base/include" -isystem "$REPO/build/minigbm/cros_gralloc"
           -isystem "$REPO/build/minigbm" -I"$WD/aosp_libhidl/minijail/include")
     obj=$W/obj/service; rm -rf "$obj"; mkdir -p "$obj" "$W/out/bin"
+    RUST_C2_DIR=$W/codec2-rust
+    CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$BIN/x86_64-linux-android33-clang" \
+        cargo build --offline --manifest-path "$REPO/Cargo.toml" --target-dir "$RUST_C2_DIR" \
+            --profile release-staticlib --target x86_64-linux-android -p codec2 --lib \
+        || die "cargo build codec2 staticlib failed"
+    RUST_C2_LIB=$RUST_C2_DIR/x86_64-linux-android/release-staticlib/libcodec2.a
+    [ -f "$RUST_C2_LIB" ] || die "missing $RUST_C2_LIB"
     objs=()
-    for s in "$M/core/nvc2_decoder.cpp" "$M/core/nvc2_caps.cpp" "$M/c2/NvC2Component.cpp" "$M/c2/service.cpp" \
+    for s in "$M/c2/NvC2Component.cpp" "$M/c2/service.cpp" \
              "$AV/codec2/components/base/SimpleC2Interface.cpp"; do
         o=$obj/$(basename "$s").o
         "${CCL[@]}" "$CXX" "${CXXFLAGS[@]}" "${INC_COMMON[@]}" "${INC_C2[@]}" "${SINC[@]}" -c "$s" -o "$o" \
@@ -398,7 +405,7 @@ if has_stage service; then
         objs+=("$o")
     done
     BINOUT=$W/out/bin/android.hardware.media.c2@1.2-service-nvprolapse
-    "$CXX" -pie -o "$BINOUT" "${objs[@]}" "${LDLIBS_BASE[@]}" -L"$MV" -L"$NV_VIDEO_LIB_DIR" \
+    "$CXX" -pie -o "$BINOUT" "${objs[@]}" "$RUST_C2_LIB" "${LDLIBS_BASE[@]}" -L"$MV" -L"$NV_VIDEO_LIB_DIR" \
         -l:libcodec2_hidl@1.2.so -l:libcodec2_hidl@1.1.so -l:libcodec2_hidl@1.0.so \
         -l:android.hardware.media.c2@1.2.so -l:android.hardware.media.c2@1.1.so -l:android.hardware.media.c2@1.0.so \
         -lcodec2_vndk -lcodec2 -lstagefright_foundation -lhidlbase -lbinder -lutils -lcutils -llog -lbase \

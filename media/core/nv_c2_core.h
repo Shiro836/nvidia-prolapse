@@ -8,9 +8,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-struct NvVideoDevice;
-struct NvC2Store;
-struct NvC2Decoder;
+typedef struct NvVideoDevice NvVideoDevice;
+typedef struct NvC2Store NvC2Store;
+typedef struct NvC2Decoder NvC2Decoder;
 
 /**
  * Return status for `nv_c2_decoder_{queue,drain,flush}`: call completed normally.

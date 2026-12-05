@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Codec2 front of the nvc2 decoder: component store + one decoder component per codec
- * that nv_video_query_caps() reports as supported. Built against pinned AOSP
- * frameworks/av (android-13 era) Codec2 headers; the parameter set follows the AOSP
- * software decoders (C2SoftVpxDec/C2SoftHevcDec IntfImpl, SimpleInterface BaseParams).
+ * Thin C++ Codec2/HIDL front over the Rust codec2 core (nv_c2_core.h).
+ * Only the Android C++ C2ComponentStore / C2Component / SimpleC2Interface
+ * adapters live here; capabilities, decoder state, buffer layout validation,
+ * parameter policy, and status mapping live in Rust (codec2 / codec2-logic).
  */
 #ifndef NVC2_C2_COMPONENT_H
 #define NVC2_C2_COMPONENT_H
@@ -12,16 +12,18 @@
 #include <cutils/native_handle.h>
 #include <util/C2InterfaceHelper.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <list>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 
-#include "nvc2_caps.h"
-#include "nvc2_decoder.h"
+#include "nv_c2_core.h"
 
 namespace nvc2 {
 
@@ -33,13 +35,14 @@ bool decode_routed_here();
 
 class Store : public C2ComponentStore {
 public:
-    /* Opens the device and queries caps. A failure is fatal for the service (no store,
-     * no silent empty list): *error names it. A GPU on which this decoder drives no codec
-     * (no NVDEC class it knows, or none of its codecs supported on the class) is no failure:
-     * no store, *error empty, *no_nvdec_gpu = its name, *no_nvdec_class = its NVDEC class
-     * (0 = none), the arguments of no_decoder_xml()/no_decoder_reason(). */
-    static std::shared_ptr<Store> Create(std::string *error, std::string *no_nvdec_gpu, uint32_t *no_nvdec_class);
+    /* Opens the Rust NvC2Store. Returns nullptr only on fatal open/ABI/caps errors (*error set);
+     * a GPU without supported NVDEC decoders still returns a Store with codec_count == 0 so
+     * verifyXml() can validate the no-decoder media_codecs_c2.xml listing. */
+    static std::shared_ptr<Store> Open(std::string *error, NvC2StoreInfo *info);
     ~Store() override;
+
+    int verifyXml(const char *xml_path, std::string *message) const;
+    size_t codecCount() const { return nv_c2_store_count(mStore); }
 
     C2String getName() const override { return "nvprolapse"; }
     c2_status_t createComponent(C2String name, std::shared_ptr<C2Component> *const component) override;
@@ -58,21 +61,18 @@ public:
     c2_status_t querySupportedParams_nb(std::vector<std::shared_ptr<C2ParamDescriptor>> *const params) const override;
     c2_status_t querySupportedValues_sm(std::vector<C2FieldSupportedValuesQuery> &fields) const override;
 
-    const std::vector<CodecEntry> &entries() const { return mEntries; }
-
 private:
     Store() = default;
-    const CodecEntry *find(const C2String &name) const;
+    bool find(const C2String &name, NvC2CodecEntry *out) const;
 
-    NvVideoDevice *mDevice = nullptr;
-    std::vector<CodecEntry> mEntries;
+    NvC2Store *mStore = nullptr;
     std::shared_ptr<C2ReflectorHelper> mReflector;
     std::atomic<c2_node_id_t> mNextId{1};
 };
 
 class Component : public C2Component, public std::enable_shared_from_this<Component> {
 public:
-    Component(NvVideoDevice *dev, const CodecEntry &entry, c2_node_id_t id,
+    Component(NvVideoDevice *dev, const NvC2CodecEntry &entry, c2_node_id_t id,
               const std::shared_ptr<C2ReflectorHelper> &reflector);
     ~Component() override;
 
@@ -88,33 +88,38 @@ public:
     std::shared_ptr<C2ComponentInterface> intf() override;
 
 private:
-    class Pool;
+    static int poolFetch(void *user_data, uint32_t width, uint32_t height, uint32_t format, NvC2OutputBuffer *out);
+    static void poolDiscard(void *user_data, const NvC2OutputBuffer *buf);
+    NvC2PoolCallbacks poolCallbacks();
+
     void loop();
     bool process(std::unique_ptr<C2Work> &work, std::unique_lock<std::mutex> &lk);
-    void deliver(std::vector<Output> &outs, std::list<std::unique_ptr<C2Work>> *done);
+    void deliver(const NvC2Output *outs, size_t count, std::list<std::unique_ptr<C2Work>> *done);
     void notify(std::list<std::unique_ptr<C2Work>> &done, std::unique_lock<std::mutex> &lk);
-    bool ensure_decoder(std::string *error);
-    void fatal(const std::string &why);
-    void drop_block(uint64_t cookie);
+    bool ensureDecoder();
+    void fatal(c2_status_t status, const char *why);
+    void dropBlock(uint64_t cookie);
 
     NvVideoDevice *mDevice;
-    CodecEntry mEntry;
+    NvC2CodecEntry mEntry;
     std::shared_ptr<Intf> mIntf;
 
     std::mutex mLock;
     std::condition_variable mCv;
     std::thread mThread;
     bool mRunning = false, mQuit = false, mError = false;
+    c2_status_t mErrorStatus = C2_OK;
     std::shared_ptr<Listener> mListener;
-    std::deque<std::unique_ptr<C2Work>> mQueue;          /* not yet given to the decoder */
-    std::map<uint64_t, std::unique_ptr<C2Work>> mPending; /* given, waiting for a picture */
-    std::unique_ptr<Decoder> mDecoder;
+    std::deque<std::unique_ptr<C2Work>> mQueue;
+    std::map<uint64_t, std::unique_ptr<C2Work>> mPending;
+    NvC2Decoder *mDecoder = nullptr;
     std::vector<uint8_t> mCsd;
     std::shared_ptr<C2BlockPool> mOutputPool;
-    std::map<uint64_t, std::shared_ptr<C2GraphicBlock>> mBlocks; /* cookie -> fetched block */
-    std::map<uint64_t, native_handle_t *> mHandles;             /* cookie -> unwrapped gralloc handle */
+    std::map<uint64_t, std::shared_ptr<C2GraphicBlock>> mBlocks;
+    std::map<uint64_t, native_handle_t *> mHandles;
     uint64_t mNextCookie = 1;
-    std::unique_ptr<C2StreamHdrStaticInfo::output> mHdr; /* last HDR static info reported */
+    bool mHasHdr = false;
+    NvC2HdrStatic mHdr{};
 };
 
 } // namespace nvc2
