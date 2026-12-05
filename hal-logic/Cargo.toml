@@ -1,0 +1,16 @@
+[package]
+name = "hal-logic"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure extension policy, ANB/AHB format/layout, ASTC/ETC2 emulation, compute-state shadow, and GPU timing logic for the Android Vulkan HAL"
+
+[dependencies]
+hal-sys = { path = "../hal-sys" }
+nv-rm-core = { path = "../rm-core" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

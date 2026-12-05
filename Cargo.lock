@@ -50,6 +50,15 @@ name = "gralloc-sys"
 version = "0.1.0"
 
 [[package]]
+name = "hal-logic"
+version = "0.1.0"
+dependencies = [
+ "hal-sys",
+ "nv-rm-core",
+ "thiserror",
+]
+
+[[package]]
 name = "hal-sys"
 version = "0.1.0"
 
