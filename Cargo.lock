@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "codec2-logic"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "thiserror",
+]
+
+[[package]]
 name = "codec2-sys"
 version = "0.1.0"
 

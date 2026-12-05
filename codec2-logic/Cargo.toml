@@ -1,0 +1,15 @@
+[package]
+name = "codec2-logic"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure Rust Codec2 capabilities, XML generation, decoder state machine, and component policy"
+
+[dependencies]
+log.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
