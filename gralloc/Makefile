@@ -19,11 +19,17 @@ NDK_CC   ?= $(NDK_BIN)/x86_64-linux-android33-clang
 NDK_CC32 ?= $(NDK_BIN)/i686-linux-android33-clang
 READELF  ?= $(NDK_BIN)/llvm-readelf
 HOST_CC  ?= gcc
+CARGO    ?= cargo
+BACKEND  ?= rust
 MINIGBM  ?= ../build/minigbm
 
 SONAME   := libgbm_mesa_wrapper.so
 SRC      := nvidia_gbm_wrapper.c
-HDRS     := include/gbm_mesa_wrapper.h include/gbm_mesa_wrapper_map_flags.h include/gbm_mesa_wrapper_layout.h
+HDRS     := include/gbm_mesa_wrapper.h include/gbm_mesa_wrapper_map_flags.h include/gbm_mesa_wrapper_layout.h include/gbm_mesa_wrapper_alloc_flags.h
+RUST_TARGET_DIR := out/rust-target
+RUST_SRCS := Cargo.toml build.rs libgbm_mesa_wrapper.ver $(wildcard src/*.rs) \
+             ../gralloc-logic/Cargo.toml $(wildcard ../gralloc-logic/src/*.rs) \
+             ../gralloc-sys/Cargo.toml $(wildcard ../gralloc-sys/src/*.rs)
 
 WARN     := -Wall -Wextra -Werror
 # Path-independent output: the same sources give the same bytes (debug info included) from any
@@ -54,6 +60,7 @@ host: out/host/$(SONAME)
 android: out/android/$(SONAME)
 android32: out/android32/$(SONAME)
 
+ifeq ($(BACKEND),c)
 out/host/$(SONAME): $(SRC) $(HDRS) Makefile
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_CFLAGS) $(LDCOMMON) -o $@ $(SRC) $(HOST_LDLIBS)
@@ -66,15 +73,41 @@ out/android32/$(SONAME): $(SRC) $(HDRS) Makefile
 	@mkdir -p $(@D)
 	$(NDK_CC32) $(ANDROID_CFLAGS) $(LDCOMMON) -o $@ $(SRC) $(ANDROID_LDLIBS)
 
-out/host/alloc-test: test/alloc-test.c $(HDRS) Makefile
-	@mkdir -p $(@D)
-	$(HOST_CC) -std=c11 -O1 -g $(PREFIX_MAP) $(WARN) -Iinclude -I/usr/include/libdrm -o $@ test/alloc-test.c -lvulkan -ldl -lpthread
-
-# 32-bit host build of the backend (i686 glibc, lib32-nvidia-utils): the lock path of the image's
-# 32-bit processes, tested on the host with lib32 Vulkan/EGL/GLES
 out/host32/$(SONAME): $(SRC) $(HDRS) Makefile
 	@mkdir -p $(@D)
 	$(HOST_CC) -m32 -D_FILE_OFFSET_BITS=64 $(HOST_CFLAGS) $(LDCOMMON) -o $@ $(SRC) $(HOST_LDLIBS)
+else
+out/host/$(SONAME): $(RUST_SRCS) Makefile
+	@mkdir -p $(@D)
+	$(CARGO) build --offline --locked --release -p gralloc --manifest-path ../Cargo.toml --target-dir $(RUST_TARGET_DIR)
+	cp -f $(RUST_TARGET_DIR)/release/$(SONAME) $@
+
+out/android/$(SONAME): $(RUST_SRCS) Makefile
+	@mkdir -p $(@D)
+	CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$(NDK_CC) \
+	    $(CARGO) build --offline --locked --release -p gralloc --manifest-path ../Cargo.toml \
+	    --target x86_64-linux-android --target-dir $(RUST_TARGET_DIR)
+	cp -f $(RUST_TARGET_DIR)/x86_64-linux-android/release/$(SONAME) $@
+
+out/android32/$(SONAME): $(RUST_SRCS) Makefile
+	@mkdir -p $(@D)
+	CARGO_TARGET_I686_LINUX_ANDROID_LINKER=$(NDK_CC32) \
+	    $(CARGO) build --offline --locked --release -p gralloc --manifest-path ../Cargo.toml \
+	    --target i686-linux-android --target-dir $(RUST_TARGET_DIR)
+	cp -f $(RUST_TARGET_DIR)/i686-linux-android/release/$(SONAME) $@
+
+out/host32/$(SONAME): $(RUST_SRCS) Makefile
+	@mkdir -p $(@D)
+	CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER="$(HOST_CC)" \
+	    RUSTFLAGS="-Clink-arg=-m32" \
+	    $(CARGO) build --offline --locked --release -p gralloc --manifest-path ../Cargo.toml \
+	    --target i686-unknown-linux-gnu --target-dir $(RUST_TARGET_DIR)
+	cp -f $(RUST_TARGET_DIR)/i686-unknown-linux-gnu/release/$(SONAME) $@
+endif
+
+out/host/alloc-test: test/alloc-test.c $(HDRS) Makefile
+	@mkdir -p $(@D)
+	$(HOST_CC) -std=c11 -O1 -g $(PREFIX_MAP) $(WARN) -Iinclude -I/usr/include/libdrm -o $@ test/alloc-test.c -lvulkan -ldl -lpthread
 
 LOCKTEST_CFLAGS := -std=c11 -O1 -g $(PREFIX_MAP) $(WARN) -Iinclude -I/usr/include/libdrm
 out/host/lock-test: test/lock-test.c $(HDRS) Makefile
@@ -86,11 +119,16 @@ out/host32/lock-test: test/lock-test.c $(HDRS) Makefile
 	    -lvulkan -lEGL -lGLESv2 -ldl
 
 # alloc-test (layout rule, LINEAR CPU buffers, formats, leaks), then lock-test for CPU-mapped
-# render targets (block-linear + GPU staging copy) in both host ABIs. About 2 minutes.
-test: out/host/$(SONAME) out/host/alloc-test out/host/lock-test out/host32/$(SONAME) out/host32/lock-test
+# render targets (block-linear + GPU staging copy). Runs host32 lock-test when i686-unknown-linux-gnu is installed.
+test: out/host/$(SONAME) out/host/alloc-test out/host/lock-test
 	DISPLAY= WAYLAND_DISPLAY= ./out/host/alloc-test ./out/host/$(SONAME)
 	DISPLAY= WAYLAND_DISPLAY= ./out/host/lock-test ./out/host/$(SONAME)
-	DISPLAY= WAYLAND_DISPLAY= ./out/host32/lock-test ./out/host32/$(SONAME)
+	@if [ "$(BACKEND)" = "c" ] || rustup target list --installed | grep -qx i686-unknown-linux-gnu; then \
+	    $(MAKE) out/host32/$(SONAME) out/host32/lock-test && \
+	    DISPLAY= WAYLAND_DISPLAY= ./out/host32/lock-test ./out/host32/$(SONAME); \
+	else \
+	    echo "host32/lock-test: skipped (i686-unknown-linux-gnu target not installed in active rust toolchain)"; \
+	fi
 
 check: out/android/$(SONAME) out/android32/$(SONAME)
 	@set -e; for pair in out/android/$(SONAME):ELF64 out/android32/$(SONAME):ELF32; do \

@@ -1,0 +1,16 @@
+[package]
+name = "gralloc-logic"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure format, modifier, memory placement, multi-planar layout and lock-flag policy for the NVIDIA gralloc backend"
+
+[dependencies]
+gralloc-sys = { path = "../gralloc-sys" }
+nv-rm-core = { path = "../rm-core" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

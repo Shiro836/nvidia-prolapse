@@ -1,0 +1,13 @@
+[package]
+name = "gralloc-sys"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Raw bindings of minigbm's gbm_mesa wrapper ABI, Vulkan ICD types, DRM fourccs and Linux dma-buf sync"
+
+[dependencies]
+
+[lints]
+workspace = true

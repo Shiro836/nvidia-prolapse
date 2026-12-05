@@ -3,6 +3,30 @@
 version = 4
 
 [[package]]
+name = "gralloc"
+version = "0.1.0"
+dependencies = [
+ "gralloc-logic",
+ "gralloc-sys",
+ "nv-ffi",
+ "nv-rm-core",
+ "thiserror",
+]
+
+[[package]]
+name = "gralloc-logic"
+version = "0.1.0"
+dependencies = [
+ "gralloc-sys",
+ "nv-rm-core",
+ "thiserror",
+]
+
+[[package]]
+name = "gralloc-sys"
+version = "0.1.0"
+
+[[package]]
 name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"

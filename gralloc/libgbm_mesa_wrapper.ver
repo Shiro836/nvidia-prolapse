@@ -1,0 +1,9 @@
+{
+    global:
+        get_gbm_ops;
+        get_gbm_map_flags_ops;
+        get_gbm_layout_ops;
+        get_gbm_alloc_flags_ops;
+    local:
+        *;
+};

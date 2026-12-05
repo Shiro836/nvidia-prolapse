@@ -1,0 +1,28 @@
+[package]
+name = "gralloc"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "NVIDIA native libgbm_mesa_wrapper.so gralloc backend for minigbm"
+
+[lib]
+name = "gbm_mesa_wrapper"
+crate-type = ["cdylib"]
+# Exported C ABI symbols live in libgbm_mesa_wrapper.so; unit tests exercise internal modules.
+doctest = false
+
+[features]
+# Source-built Mesa NVK over the Rust RM backend (libvulkan_nouveau.so).
+source-rm = []
+
+[dependencies]
+gralloc-logic = { path = "../gralloc-logic" }
+gralloc-sys = { path = "../gralloc-sys" }
+nv-ffi = { path = "../nv-ffi" }
+nv-rm-core = { path = "../rm-core" }
+thiserror.workspace = true
+
+[lints]
+workspace = true
