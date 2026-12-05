@@ -26,6 +26,7 @@ NV_VIDEO_LIB ?=
 NV_VIDEO_ANDROID_LIB ?=
 
 RUST_TARGET_DIR := $(CURDIR)/out/rust-target
+MEDIA_TEST_TARGET_DIR := $(CURDIR)/out/rust-tests-target
 HOST_STATICLIB  := $(RUST_TARGET_DIR)/release/libcodec2.a
 ANDROID_STATICLIB := $(RUST_TARGET_DIR)/x86_64-linux-android/release-staticlib/libcodec2.a
 
@@ -35,6 +36,7 @@ CORE_HDRS := core/nv_c2_core.h $(NV_VIDEO_INC)/nv_video.h
 RUST_SRCS := $(wildcard $(R)/codec2/src/*.rs $(R)/codec2/src/bin/*.rs $(R)/codec2/Cargo.toml \
              $(R)/codec2-logic/src/*.rs $(R)/codec2-logic/Cargo.toml \
              $(R)/codec2-sys/src/*.rs $(R)/codec2-sys/Cargo.toml)
+MEDIA_TEST_SRCS := $(wildcard tests-rs/Cargo.toml tests-rs/src/*.rs tests-rs/src/bin/*.rs)
 
 all: test
 
@@ -84,10 +86,12 @@ out/android/nvc2-xmlgen: $(RUST_SRCS) Makefile
 # an FFmpeg software-decoder reference or pinned hashes.
 realtest: out/host/real_codec_test
 	./out/host/real_codec_test $(CODEC) $(STREAM) $(REF) $(W) $(H) $(POOL)
-out/host/real_codec_test: $(HOST_STATICLIB) $(CORE_HDRS) test/real_codec_test.cpp Makefile
+out/host/real_codec_test: $(RUST_SRCS) $(MEDIA_TEST_SRCS) Makefile
 	@test -n "$(NV_VIDEO_LIB)" || { echo "NV_VIDEO_LIB= the GNU build of the nv_video backend"; exit 1; }
-	@mkdir -p $(@D)
-	$(HOST_CXX) $(CXXFLAGS_COMMON) -o $@ test/real_codec_test.cpp $(HOST_STATICLIB) $(NV_VIDEO_LIB) -lpthread -ldl -lm
+	@mkdir -p $(@D) $(MEDIA_TEST_TARGET_DIR)
+	RUSTFLAGS="$(XMLGEN_HOST_RUSTFLAGS)" $(CARGO) build --offline --locked --manifest-path $(R)/Cargo.toml \
+		--target-dir $(MEDIA_TEST_TARGET_DIR) --release -p media-tests --bin real_codec_test
+	install -m 0755 $(MEDIA_TEST_TARGET_DIR)/release/real_codec_test $@
 
 realtest-all: out/host/real_codec_test
 	bash test/run-real-tests.sh
@@ -96,9 +100,14 @@ smoke: out/host/real_codec_test
 	bash test/decode-smoke.sh
 
 c2-smoke: out/android/c2_smoke
-out/android/c2_smoke: test/c2_smoke.cpp Makefile
-	@mkdir -p $(@D)
-	$(NDK_CXX) -std=c++17 -O2 -Wall -Wextra -Werror -static-libstdc++ -o $@ test/c2_smoke.cpp -lmediandk -llog
+out/android/c2_smoke: $(MEDIA_TEST_SRCS) Makefile
+	@mkdir -p $(@D) $(MEDIA_TEST_TARGET_DIR)
+	CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$(NDK_CC)" \
+	RUSTFLAGS="-C link-arg=-lmediandk -C link-arg=-llog" \
+	$(CARGO) build --offline --locked --manifest-path $(R)/Cargo.toml \
+		--target-dir $(MEDIA_TEST_TARGET_DIR) --release --target x86_64-linux-android \
+		-p media-tests --bin c2_smoke
+	install -m 0755 $(MEDIA_TEST_TARGET_DIR)/x86_64-linux-android/release/c2_smoke $@
 
 android: out/android/libcodec2.a
 out/android/libcodec2.a: $(RUST_SRCS) Makefile
