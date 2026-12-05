@@ -1,0 +1,25 @@
+[package]
+name = "nvrm-gallium"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Gallium pipe_screen and pipe_context driver over the native RM backend, linked into libgallium_dri"
+
+[lib]
+crate-type = ["staticlib"]
+# The crate calls Mesa's hidden-visibility C symbols resolved when Mesa links
+# libgallium_dri. Native and Miri unit tests cover pure/FFI-recovery helpers
+# that do not call Mesa or RM symbols.
+doctest = false
+
+[dependencies]
+nv-ffi = { path = "../nv-ffi" }
+nv-rm-abi = { path = "../rm-abi" }
+nv-rm-core = { path = "../rm-core" }
+nvrm-logic = { path = "../nvrm-logic" }
+nvrm-sys = { path = "../nvrm-sys" }
+
+[lints]
+workspace = true

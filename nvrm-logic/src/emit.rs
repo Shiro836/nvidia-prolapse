@@ -888,6 +888,7 @@ pub fn emit_render_enable(p: &mut impl PushSink, cond_addr: Option<(u64, bool)>)
         } else {
             g3d::RENDER_ENABLE_IF_NOT_EQUAL
         };
+        p.immd(SUBC_3D, g3d::WAIT_FOR_IDLE, 0);
         p.mthd(
             SUBC_3D,
             g3d::SET_RENDER_ENABLE_A,
@@ -895,6 +896,102 @@ pub fn emit_render_enable(p: &mut impl PushSink, cond_addr: Option<(u64, bool)>)
         );
     } else {
         p.immd(SUBC_3D, g3d::SET_RENDER_ENABLE_C, g3d::RENDER_ENABLE_TRUE);
+    }
+}
+
+/// Emits `SET_ZPASS_PIXEL_COUNT` enable/disable (`nvrm_set_active_query_state`).
+pub fn emit_zpass_enable(p: &mut impl PushSink, enable: bool) {
+    p.immd(SUBC_3D, g3d::SET_ZPASS_PIXEL_COUNT, u32::from(enable));
+}
+
+/// Emits begin/end query semaphore report (`nvrm_query_report`).
+pub fn emit_query_report(
+    p: &mut impl PushSink,
+    qtype: u32,
+    index: u32,
+    addr: u64,
+    zpass_enable: bool,
+) {
+    match qtype {
+        nvrm_sys::PIPE_QUERY_OCCLUSION_COUNTER
+        | nvrm_sys::PIPE_QUERY_OCCLUSION_PREDICATE
+        | nvrm_sys::PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE => {
+            p.immd(SUBC_3D, g3d::SET_ZPASS_PIXEL_COUNT, u32::from(zpass_enable));
+            emit_report_semaphore(
+                p,
+                addr,
+                g3d::REPORT_LOC_ALL,
+                g3d::REPORT_TYPE_ZPASS_PIXEL_CNT64,
+                0,
+                false,
+            );
+        }
+        nvrm_sys::PIPE_QUERY_PRIMITIVES_GENERATED => {
+            emit_report_semaphore(
+                p,
+                addr,
+                g3d::REPORT_LOC_STREAMING_OUTPUT,
+                g3d::REPORT_TYPE_VTG_PRIMITIVES_OUT,
+                0,
+                false,
+            );
+        }
+        nvrm_sys::PIPE_QUERY_PRIMITIVES_EMITTED => {
+            emit_report_semaphore(
+                p,
+                addr,
+                g3d::REPORT_LOC_STREAMING_OUTPUT,
+                g3d::REPORT_TYPE_STREAMING_PRIMITIVES_SUCCEEDED,
+                index,
+                false,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Disables stream output (`SET_STREAM_OUTPUT = 0`).
+pub fn emit_so_disable(p: &mut impl PushSink) {
+    p.immd(SUBC_3D, g3d::SET_STREAM_OUTPUT, 0);
+}
+
+/// Enables stream output (`SET_STREAM_OUTPUT = 1`).
+pub fn emit_so_enable(p: &mut impl PushSink) {
+    p.immd(SUBC_3D, g3d::SET_STREAM_OUTPUT, 1);
+}
+
+/// Emits one `STREAMING_BYTE_COUNT` counter report during stream-output pause.
+pub fn emit_so_pause_report(p: &mut impl PushSink, counter_va: u64, index: u32) {
+    emit_report_semaphore(
+        p,
+        counter_va,
+        g3d::REPORT_LOC_STREAMING_OUTPUT,
+        g3d::REPORT_TYPE_STREAMING_BYTE_COUNT,
+        index,
+        true,
+    );
+}
+
+/// Emits trailing WFI and shader cache invalidation after stream-output pause.
+pub fn emit_so_pause_end(p: &mut impl PushSink) {
+    p.immd(SUBC_3D, g3d::WAIT_FOR_IDLE, 0);
+    p.immd(
+        SUBC_3D,
+        g3d::INVALIDATE_SHADER_CACHES_NO_WFI,
+        0x1010, // global_data (bit 4) | constant (bit 12)
+    );
+}
+
+/// Emits one stream-output buffer binding (or disables slot `i` when `binding` is `None`).
+pub fn emit_so_buffer(p: &mut impl PushSink, i: u32, binding: Option<(u64, u32, u32)>) {
+    if let Some((addr, size, load_wptr)) = binding {
+        p.mthd(
+            SUBC_3D,
+            g3d::set_so_buffer_enable(i),
+            &[1, high_u32(addr), low_u32(addr), size, load_wptr],
+        );
+    } else {
+        p.immd(SUBC_3D, g3d::set_so_buffer_enable(i), 0);
     }
 }
 
@@ -1916,6 +2013,24 @@ pub fn emit_index_buffer(
     }
 }
 
+/// Emits primitive restart enable/index and global base instance index.
+pub fn emit_draw_preamble(
+    p: &mut impl PushSink,
+    primitive_restart: bool,
+    restart_index: u32,
+    start_instance: u32,
+) {
+    p.immd(
+        SUBC_3D,
+        g3d::SET_DA_PRIMITIVE_RESTART,
+        u32::from(primitive_restart),
+    );
+    if primitive_restart {
+        p.immd(SUBC_3D, g3d::SET_DA_PRIMITIVE_RESTART_INDEX, restart_index);
+    }
+    p.immd(SUBC_3D, g3d::SET_GLOBAL_BASE_INSTANCE_INDEX, start_instance);
+}
+
 /// Parameters for [`emit_draw_direct`].
 #[derive(Debug, Clone, Copy)]
 pub struct DirectDrawParams {
@@ -1923,6 +2038,8 @@ pub struct DirectDrawParams {
     pub op: u32,
     /// True for indexed draws (`DRAW_INDEX_BUFFER`).
     pub indexed: bool,
+    /// Draw index passed to pre-`PASCAL_B` MME instanced draw macro (`drawid_offset + d`).
+    pub draw_id: u32,
     /// First vertex or first index.
     pub start: u32,
     /// Vertex or index count.
@@ -1951,9 +2068,9 @@ pub fn emit_draw_direct(p: &mut impl PushSink, cls_eng3d: u16, d: &DirectDrawPar
         } else {
             MmeMacro::Draw
         };
-        p.immd(SUBC_3D, crate::mme::mme_scratch_draw_begin_mthd(), d.op);
+        p.mthd(SUBC_3D, crate::mme::mme_scratch_draw_begin_mthd(), &[d.op]);
         p.begin_one_inc(SUBC_3D, g3d::call_mme_macro(macro_id.index()));
-        p.inline_data(0);
+        p.inline_data(d.draw_id);
         p.inline_data(d.count);
         p.inline_data(d.instance_count);
         p.inline_data(d.start);
@@ -1964,11 +2081,6 @@ pub fn emit_draw_direct(p: &mut impl PushSink, cls_eng3d: u16, d: &DirectDrawPar
     } else if hw_instancing {
         p.immd(SUBC_3D, g3d::SET_GLOBAL_BASE_VERTEX_INDEX, base_vertex);
         p.immd(SUBC_3D, g3d::SET_VERTEX_ID_BASE, base_vertex);
-        p.immd(
-            SUBC_3D,
-            g3d::SET_GLOBAL_BASE_INSTANCE_INDEX,
-            d.start_instance,
-        );
         p.immd(SUBC_3D, g3d::SET_INSTANCE_COUNT, d.instance_count);
         p.immd(SUBC_3D, g3d::BEGIN, d.op | g3d::BEGIN_INSTANCE_ITERATE);
         if d.indexed {
@@ -1980,11 +2092,6 @@ pub fn emit_draw_direct(p: &mut impl PushSink, cls_eng3d: u16, d: &DirectDrawPar
     } else {
         p.immd(SUBC_3D, g3d::SET_GLOBAL_BASE_VERTEX_INDEX, base_vertex);
         p.immd(SUBC_3D, g3d::SET_VERTEX_ID_BASE, base_vertex);
-        p.immd(
-            SUBC_3D,
-            g3d::SET_GLOBAL_BASE_INSTANCE_INDEX,
-            d.start_instance,
-        );
         for inst in 0..d.instance_count {
             let inst_bit = if inst == 0 {
                 g3d::BEGIN_INSTANCE_FIRST
@@ -2012,13 +2119,11 @@ pub fn emit_draw_indirect_turing(
     draw_count: u32,
     stride: u32,
 ) {
-    if cls_eng3d < class::BLACKWELL_A {
-        p.immd(
-            SUBC_3D,
-            g3d::SET_MME_DATA_FIFO_CONFIG,
-            g3d::MME_FIFO_SIZE_4KB,
-        );
-    }
+    let begin_word = if cls_eng3d >= class::PASCAL_B {
+        op | g3d::BEGIN_INSTANCE_ITERATE
+    } else {
+        op
+    };
     let macro_id = if indexed {
         MmeMacro::DrawIndexedIndirect
     } else {
@@ -2028,7 +2133,7 @@ pub fn emit_draw_indirect_turing(
         SUBC_3D,
         g3d::call_mme_macro(macro_id.index()),
         &[
-            op | g3d::BEGIN_INSTANCE_ITERATE,
+            begin_word,
             high_u32(indirect_addr),
             low_u32(indirect_addr),
             draw_count,
@@ -2037,7 +2142,91 @@ pub fn emit_draw_indirect_turing(
     );
 }
 
-/// Emits the compute QMD PCAS launch sequence and post-dispatch flush (`nvrm_launch_grid`).
+/// Emits the `DRAW_BEGIN` scratch write before pre-Turing indirect draw chunks.
+pub fn emit_draw_indirect_pre_turing_setup(p: &mut impl PushSink, cls_eng3d: u16, op: u32) {
+    let begin_word = if cls_eng3d >= class::PASCAL_B {
+        op | g3d::BEGIN_INSTANCE_ITERATE
+    } else {
+        op
+    };
+    p.mthd(
+        SUBC_3D,
+        crate::mme::mme_scratch_draw_begin_mthd(),
+        &[begin_word],
+    );
+}
+
+/// Starts one pre-Turing indirect draw MME chunk; caller inserts the `NO_PREFETCH` GPFIFO entry.
+pub fn emit_draw_indirect_pre_turing_chunk_hdr(
+    p: &mut impl PushSink,
+    indexed: bool,
+    count: u32,
+    pad_dw: u32,
+    range_dw: u32,
+) {
+    let macro_id = if indexed {
+        MmeMacro::DrawIndexedIndirect
+    } else {
+        MmeMacro::DrawIndirect
+    };
+    p.begin_one_inc(SUBC_3D, g3d::call_mme_macro(macro_id.index()));
+    p.inline_data(count);
+    p.inline_data(pad_dw);
+    p.update_last_count(range_dw);
+}
+
+/// Emits Turing+ MME DMA indirect compute dispatch call (`nvrm_launch_grid`).
+pub fn emit_dispatch_indirect_turing(
+    p: &mut impl PushSink,
+    cls_compute: u16,
+    dispatch_addr: u64,
+    desc_addr: u64,
+    qmd_addr: u64,
+) {
+    if cls_compute < class::BLACKWELL_COMPUTE_A {
+        p.immd(
+            SUBC_3D,
+            g3d::SET_MME_DATA_FIFO_CONFIG,
+            g3d::MME_FIFO_SIZE_4KB,
+        );
+    }
+    p.one_inc(
+        SUBC_3D,
+        g3d::call_mme_macro(MmeMacro::DispatchIndirect.index()),
+        &[
+            high_u32(dispatch_addr),
+            low_u32(dispatch_addr),
+            high_u32(desc_addr),
+            low_u32(desc_addr),
+            high_u32(qmd_addr),
+            low_u32(qmd_addr),
+        ],
+    );
+}
+
+/// Starts pre-Turing indirect compute dispatch; caller inserts the 12-byte `NO_PREFETCH` entry.
+pub fn emit_dispatch_indirect_pre_turing_hdr(p: &mut impl PushSink) {
+    p.immd_word(SUBC_3D, host::SET_REFERENCE, 0);
+    p.begin_one_inc(
+        SUBC_3D,
+        g3d::call_mme_macro(MmeMacro::DispatchIndirect.index()),
+    );
+    p.update_last_count(3);
+}
+
+/// Finishes pre-Turing indirect compute dispatch inline words after the `NO_PREFETCH` entry.
+pub fn emit_dispatch_indirect_pre_turing_tail(
+    p: &mut impl PushSink,
+    desc_addr: u64,
+    qmd_addr: u64,
+) {
+    p.inline_data(high_u32(desc_addr));
+    p.inline_data(low_u32(desc_addr));
+    p.inline_data(high_u32(qmd_addr));
+    p.inline_data(low_u32(qmd_addr));
+}
+
+/// Emits the compute QMD PCAS launch sequence and post-dispatch shader-data flush.
 pub fn emit_dispatch_pcas(p: &mut impl PushSink, cls_compute: u16, qmd_addr: u64) {
     p.immd(
         SUBC_COMPUTE,
@@ -2063,7 +2252,7 @@ pub fn emit_dispatch_pcas(p: &mut impl PushSink, cls_compute: u16, qmd_addr: u64
         );
     }
     p.immd(SUBC_COMPUTE, compute::SET_RENDER_ENABLE_OVERRIDE, 0);
-    p.immd(SUBC_COMPUTE, compute::INVALIDATE_SHADER_CACHES, 0x14);
+    emit_flush_shader_data(p);
 }
 
 #[cfg(test)]

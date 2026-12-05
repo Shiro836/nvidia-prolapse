@@ -158,6 +158,17 @@ name = "nvkmd-sys"
 version = "0.1.0"
 
 [[package]]
+name = "nvrm-gallium"
+version = "0.1.0"
+dependencies = [
+ "nv-ffi",
+ "nv-rm-abi",
+ "nv-rm-core",
+ "nvrm-logic",
+ "nvrm-sys",
+]
+
+[[package]]
 name = "nvrm-logic"
 version = "0.1.0"
 dependencies = [

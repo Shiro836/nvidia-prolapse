@@ -58,7 +58,7 @@ ALLOWLIST_TYPES = [
     "disk_cache", "blob", "u_upload_mgr", "glsl_sampler_dim", "gl_access_qualifier",
     "nir_shader", "nir_builder", "nir_instr", "nir_intrinsic_instr", "nir_tex_instr",
     "nir_variable", "nir_def", "nir_src", "nir_shader_compiler_options",
-    "nir_block", "nir_cf_node", "nir_function", "nir_cursor",
+    "nir_block", "nir_cf_node", "nir_function", "nir_cursor", "gl_vert_attrib",
     "nir_lower_tex_options", "nir_lower_image_options",
     "nir_lower_compute_system_values_options", "nir_metadata", "nir_intrinsic_op",
     "nir_tex_src_type", "nir_image_intrinsic_type", "nir_atomic_op", "nir_instr_type",

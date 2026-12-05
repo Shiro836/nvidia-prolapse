@@ -105,10 +105,15 @@ pub const TU102_SHADER_HEADER_SIZE: u32 = 32 * 4;
 /// Required byte alignment for uploaded shader instructions.
 pub const SHADER_CODE_ALIGN: u32 = 0x80;
 
+/// Maximum Gallium shader stages (`MESA_SHADER_KERNEL + 1`).
+pub const NUM_SHADER_STAGES: usize = 15;
+
 /// Push-buffer chunk size in bytes.
 pub const PUSH_SIZE_B: u32 = 256 * 1024;
 /// Maximum total push-buffer memory retained per context.
 pub const PUSH_MEM_MAX_B: u64 = 16 * 1024 * 1024;
+/// Maximum chunks one open batch may fill before flushing (`PUSH_MEM_MAX_B / PUSH_SIZE_B / 2`).
+pub const PUSH_BATCH_MAX_CHUNKS: usize = 32;
 /// Maximum GPFIFO entries per submission batch.
 pub const MAX_EXECS: usize = 1000;
 /// GPFIFO entry headroom reserved before a command forces a flush.
@@ -1286,7 +1291,7 @@ pub fn drv_cb_diff_runs(
 /// Maps recent `flush_seq` values to their RM submission tokens (`NVRM_SEQ_RING`).
 #[derive(Debug, Clone)]
 pub struct SeqTokenRing {
-    tokens: [u64; SEQ_RING],
+    entries: [(u64, u64); SEQ_RING],
 }
 
 impl Default for SeqTokenRing {
@@ -1300,7 +1305,7 @@ impl SeqTokenRing {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            tokens: [0; SEQ_RING],
+            entries: [(0, 0); SEQ_RING],
         }
     }
 
@@ -1309,20 +1314,22 @@ impl SeqTokenRing {
     pub fn record(&mut self, flush_seq: u64, token: u64) {
         const RING_U64: u64 = 64;
         let idx = usize::try_from(flush_seq % RING_U64).unwrap_or(0);
-        self.tokens[idx] = token;
+        self.entries[idx] = (flush_seq, token);
     }
 
-    /// Returns the token for `seq` if still in the ring, or `None` if it already retired
-    /// (more than `SEQ_RING` flushes old).
+    /// Returns the token for `seq`, clamping evicted sequences to the oldest live slot
+    /// (matching `nvrm_seq_token` in `nvrm_context.c`).
     #[inline]
     #[must_use]
-    pub fn lookup(&self, current_flush_seq: u64, seq: u64) -> Option<u64> {
+    pub fn lookup(&self, current_flush_seq: u64, mut seq: u64) -> u64 {
         const RING_U64: u64 = 64;
-        if seq == 0 || current_flush_seq.saturating_sub(seq) >= RING_U64 {
-            return None;
+        debug_assert!(seq < current_flush_seq);
+        if seq + RING_U64 < current_flush_seq {
+            seq = current_flush_seq - RING_U64;
         }
         let idx = usize::try_from(seq % RING_U64).unwrap_or(0);
-        Some(self.tokens[idx])
+        debug_assert_eq!(self.entries[idx].0, seq);
+        self.entries[idx].1
     }
 }
 

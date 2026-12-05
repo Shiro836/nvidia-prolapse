@@ -957,6 +957,10 @@ pub mod g3d {
     pub const REPORT_TYPE_STREAMING_PRIMITIVES_SUCCEEDED: u32 = 0x0B;
     /// `g3d::REPORT_TYPE_STREAMING_PRIMITIVES_NEEDED` hardware constant.
     pub const REPORT_TYPE_STREAMING_PRIMITIVES_NEEDED: u32 = 0x0D;
+    /// `g3d::REPORT_TYPE_VTG_PRIMITIVES_OUT` hardware constant.
+    pub const REPORT_TYPE_VTG_PRIMITIVES_OUT: u32 = 0x12;
+    /// `g3d::REPORT_TYPE_STREAMING_BYTE_COUNT` hardware constant.
+    pub const REPORT_TYPE_STREAMING_BYTE_COUNT: u32 = 0x1A;
     /// `g3d::REPORT_STRUCT_FOUR_WORDS` hardware constant.
     pub const REPORT_STRUCT_FOUR_WORDS: u32 = 0x0;
     /// `g3d::REPORT_STRUCT_ONE_WORD` hardware constant.
