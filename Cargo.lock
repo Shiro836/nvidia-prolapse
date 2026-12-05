@@ -3,6 +3,17 @@
 version = 4
 
 [[package]]
+name = "codec2"
+version = "0.1.0"
+dependencies = [
+ "codec2-logic",
+ "codec2-sys",
+ "log",
+ "nv-ffi",
+ "nv-rm-core",
+]
+
+[[package]]
 name = "codec2-logic"
 version = "0.1.0"
 dependencies = [

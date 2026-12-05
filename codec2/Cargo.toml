@@ -1,0 +1,29 @@
+[package]
+name = "codec2"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "FFI boundary crate for the Codec2 NVDEC HAL and nvc2-xmlgen"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+# The library calls libnv_bionic_native.so (nv_video_*) at link time; unit tests
+# exercise the FFI boundary and panic guards without linking libnv_bionic_native.so.
+doctest = false
+
+[[bin]]
+name = "nvc2-xmlgen"
+path = "src/bin/nvc2-xmlgen.rs"
+test = false
+
+[dependencies]
+codec2-logic = { path = "../codec2-logic" }
+codec2-sys = { path = "../codec2-sys" }
+log.workspace = true
+nv-ffi = { path = "../nv-ffi" }
+nv-rm-core = { path = "../rm-core" }
+
+[lints]
+workspace = true

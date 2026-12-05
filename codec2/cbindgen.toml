@@ -1,0 +1,32 @@
+# media/core/nv_c2_core.h is generated from codec2/src/abi.rs by media/gen-c2-header.py.
+language = "C"
+style = "tag"
+include_guard = "NV_C2_CORE_H"
+no_includes = true
+sys_includes = ["stdbool.h", "stddef.h", "stdint.h"]
+header = """/* SPDX-License-Identifier: MIT
+ * Generated from codec2/src/abi.rs by media/gen-c2-header.py (cbindgen); do not edit.
+ * The ownership and threading contract of every entry is documented in codec2/src/abi.rs. */"""
+after_includes = """struct NvVideoDevice;
+struct NvC2Store;
+struct NvC2Decoder;"""
+documentation_style = "doxy"
+usize_is_size_t = true
+cpp_compat = true
+
+[parse]
+parse_deps = false
+
+[export]
+include = [
+    "NVC2_.*",
+    "NvC2.*",
+]
+exclude = [
+    "NvVideoDevice",
+    "NvC2Store",
+    "NvC2Decoder",
+]
+
+[fn]
+args = "auto"
