@@ -1,0 +1,13 @@
+[package]
+name = "hal-sys"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Raw bindings of Android hwvulkan/ANB/AHB/minigbm ABIs, Vulkan 1.4 ICD types, and POSIX/Android syscalls"
+
+[dependencies]
+
+[lints]
+workspace = true
