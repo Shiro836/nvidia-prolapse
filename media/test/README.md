@@ -3,7 +3,7 @@
 The fast `make test` suite runs the decoder core against a scripted `nv_video` stub. The
 tests here drive the real backend and the GPU and are opt-in.
 
-`real_codec_test` links `nvc2::Decoder` against the GNU build of `libnv_bionic_native` and
+`real_codec_test` links the Rust `codec2` core (`libcodec2.a`) against the GNU build of `libnv_bionic_native` and
 decodes a stream on NVDEC. One invocation is one codec and one output layout:
 
 ```
