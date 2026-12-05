@@ -35,7 +35,7 @@ android/provision.sh
 say "Mesa object store build/mesa-git (worktrees are taken from it at the pins)"
 MESA_URL=https://gitlab.freedesktop.org/mesa/mesa.git
 NVK_PIN=$(sed -n 's/^PIN = "\([0-9a-f]\{40\}\)".*/\1/p' mesa/build.py)
-HAL_PIN=$(sed -n 's/^MESA_SHA := \([0-9a-f]\{40\}\)$/\1/p' hal/Makefile)
+HAL_PIN=$(sed -n 's/^const MESA_SHA: &str = "\([0-9a-f]\{40\}\)";/\1/p' hal/build.rs)
 GRALLOC_PIN=$(sed -n 's/^MESA_REV *:= \([0-9a-f]\{40\}\)$/\1/p' gralloc/Makefile)
 [ -n "$NVK_PIN" ] && [ -n "$HAL_PIN" ] && [ -n "$GRALLOC_PIN" ] || die "could not read the Mesa pins"
 [ -d build/mesa-git/.git ] || git init -q build/mesa-git
