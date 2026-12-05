@@ -7,9 +7,11 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent
+sys.path.insert(0, str(HERE.parent / "tools"))
+from build_common import ROOT  # noqa: E402
 # The pin lives in one place, mesa/build.py's `PIN = "<sha>"` line (build.sh reads it the same way).
 pins = re.findall(r'^PIN = "([0-9a-f]{40})"', (HERE / "build.py").read_text(), re.MULTILINE)
 if len(pins) != 1:

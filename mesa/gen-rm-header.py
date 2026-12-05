@@ -15,7 +15,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from build_common import ROOT  # noqa: E402
+
 CRATE = ROOT / "rm-abi"
 HEADER = ROOT / "mesa/nv_rm.h"
 CBINDGEN_VERSION = "0.29.2"  # mesa/compiler/build.py

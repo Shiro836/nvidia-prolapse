@@ -19,13 +19,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from build_common import NDK, ROOT  # noqa: E402
+
 CRATE = ROOT / "nvrm-sys"
 WRAPPER = CRATE / "wrapper.h"
 GLUE_DIR = ROOT / "mesa/gallium-nvrm"
 BINDGEN_VERSION = "0.72.1"  # mesa/compiler/build.py
 RUST_TARGET = "1.99.1"  # rust-toolchain.toml
-NDK = ROOT / "build/android-work/ndk/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64"
 
 # build dir -> (output module, clang target, Android triple or None)
 TARGETS = {

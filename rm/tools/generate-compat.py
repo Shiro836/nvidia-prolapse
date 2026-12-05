@@ -2,10 +2,11 @@
 """Generate exact-tag RM wire metadata from independent public C probe artifacts.
 No driver loads, runtime probes, branch interpolation, or header guesses.
 """
-import hashlib,json,re
+import hashlib, json, re, sys
 from pathlib import Path
-ROOT=Path(__file__).resolve().parents[2]
-NATIVE=Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from build_common import ROOT  # noqa: E402
+NATIVE = ROOT / "rm"
 SOURCES={}; layouts={}; versions={}; files=[]
 
 def parse(path):

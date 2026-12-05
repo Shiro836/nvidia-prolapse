@@ -32,12 +32,12 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
-SFX = os.environ.get("NVRM_GL_DIR_SUFFIX", "")
-NDK = ROOT / "build/android-work/ndk/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64"
-TRIPLES = {"android": "x86_64-linux-android", "android32": "i686-linux-android"}
-sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(HERE.parents[1] / "tools"))
+from build_common import NDK, ROOT  # noqa: E402
 import native_rust_profile as profiles  # noqa: E402
+
+SFX = os.environ.get("NVRM_GL_DIR_SUFFIX", "")
+TRIPLES = {"android": "x86_64-linux-android", "android32": "i686-linux-android"}
 
 
 def must(path):

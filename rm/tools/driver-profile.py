@@ -35,8 +35,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-RM_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from build_common import ROOT  # noqa: E402
+
+RM_DIR = ROOT / "rm"
 PROFILES_DIR = RM_DIR / "tools" / "profiles"
 COMPAT_DATA_PATH = RM_DIR / "src" / "compat_data.rs"
 PROVENANCE_PATH = RM_DIR / "tools" / "compat-provenance.json"

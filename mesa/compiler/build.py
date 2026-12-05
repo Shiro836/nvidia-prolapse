@@ -8,25 +8,16 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
-PIN = "ddaf85e353442d9d7f192fdcf1823e652e3f2ee3"  # tag mesa-26.2.5
-SOURCE = ROOT / "build/mesa-nak-source"
-TOOLS = ROOT / "build/nak-tools"
-NDK = ROOT / "build/android-work/ndk/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64"
 sys.path.insert(0, str(HERE.parent))
 import android_libelf  # Mesa >= 26: NVK (nouveau vulkan) requires libelf
-sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(HERE.parents[1] / "tools"))
+from build_common import NDK, ROOT, ninja_load, run  # noqa: E402
 from fetch import retry_run  # noqa: E402  (network commands: retries with backoff)
 import cc_launcher  # noqa: E402  (NATIVE_CC_LAUNCHER: ccache in front of the C/C++ compilers)
 
-
-def ninja_load():
-    """`-l N` when NINJA_LOAD is set (packaging/native/build-native.sh builds targets concurrently: each ninja
-    keeps -j but stops starting jobs while the load average is above N)."""
-    return ["-l", os.environ["NINJA_LOAD"]] if os.environ.get("NINJA_LOAD") else []
-
-def run(args, **kwargs):
-    subprocess.run([str(a) for a in args], check=True, **kwargs)
+PIN = "ddaf85e353442d9d7f192fdcf1823e652e3f2ee3"  # tag mesa-26.2.5
+SOURCE = ROOT / "build/mesa-nak-source"
+TOOLS = ROOT / "build/nak-tools"
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

@@ -24,7 +24,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from build_common import ROOT  # noqa: E402
+
 OUT = ROOT / "build/nvkmd-harness"
 BUILD = ROOT / "build/nvk-host"
 GOLDEN = Path(__file__).resolve().parent / "nvkmd-harness.calls"

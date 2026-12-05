@@ -10,8 +10,8 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent
-sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(HERE.parent / "tools"))
+from build_common import NDK, ROOT, ninja_load, run
 import native_rust_profile as profiles
 import cc_launcher  # NATIVE_CC_LAUNCHER (ccache) in front of the C/C++ compilers
 from fetch import fetch, retry_run  # pinned downloads: mirrors, retries, verified before kept
@@ -21,17 +21,7 @@ PIN = "ddaf85e353442d9d7f192fdcf1823e652e3f2ee3"  # tag mesa-26.2.5
 SOURCE = ROOT / "build/mesa-rm-source"
 TOOLS = ROOT / "build/nak-tools/bin"
 DEPS = ROOT / "build/nvk-host-deps"
-NDK = ROOT / "build/android-work/ndk/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64"
 ANDROID = ROOT / "build/android-work/deps"
-
-
-def ninja_load():
-    """`-l N` when NINJA_LOAD is set (packaging/native/build-native.sh builds targets concurrently: each ninja
-    keeps -j but stops starting jobs while the load average is above N)."""
-    return ["-l", os.environ["NINJA_LOAD"]] if os.environ.get("NINJA_LOAD") else []
-
-def run(command, **kwargs):
-    subprocess.run([str(x) for x in command], check=True, **kwargs)
 
 # Meson options removed from or added to our patches. On --reconfigure Meson validates -D flags
 # against the stored coredata.dat / cmd_line.txt before re-reading meson_options.txt, failing with
