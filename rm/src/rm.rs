@@ -2766,7 +2766,10 @@ mod budget_tests {
         let other = if kind == 0x06 { 0xfe } else { 0x06 };
         assert!(matches!(
             device.allocate_block_linear(1 << 16, 1 << 16, false, SysmemCache::GpuUncached, other),
-            Err(Error::Contract(_))
+            Err(Error::Memory(MemoryError::BlockLinearKind {
+                kind: requested,
+                generic,
+            })) if requested == other && generic == kind
         ));
     }
     #[test]
