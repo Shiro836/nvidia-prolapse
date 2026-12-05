@@ -158,6 +158,14 @@ name = "nvkmd-sys"
 version = "0.1.0"
 
 [[package]]
+name = "nvrm-logic"
+version = "0.1.0"
+dependencies = [
+ "nv-rm-core",
+ "nvrm-sys",
+]
+
+[[package]]
 name = "nvrm-sys"
 version = "0.1.0"
 

@@ -1,0 +1,15 @@
+[package]
+name = "nvrm-logic"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure Rust push-buffer encoding, state translation, MME macro definitions, shader cache and policy for the nvrm Gallium driver"
+
+[dependencies]
+nv-rm-core = { path = "../rm-core" }
+nvrm-sys = { path = "../nvrm-sys" }
+
+[lints]
+workspace = true
