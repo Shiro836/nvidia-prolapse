@@ -322,7 +322,10 @@ pub(crate) fn import(
     client.control(client.root, 0x3d06, &mut imported)?;
     let handle = imported.object.object;
     // ctrl0000client.h:60 -> hObject,mapFlags,addressSpaceType; 1=sysmem,2=vidmem.
-    let mut address_space = [handle, 0, 0];
+    // Pass NVOS33_FLAGS_MAPPING_DIRECT so pre-Ampere RM returns ADDR_SYSMEM (1)
+    // for GPU-cached sysmem imports instead of NV_ERR_NOT_SUPPORTED (0x56), while
+    // still returning ADDR_FBMEM (2) for video-memory imports (kern_bus_gm107.c).
+    let mut address_space = [handle, crate::rm::NVOS33_FLAGS_MAPPING_DIRECT, 0];
     let query = client.control(client.root, 0xd01, &mut address_space);
     let system = match query {
         Ok(()) if address_space[2] == 1 || address_space[2] == 2 => address_space[2] == 1,
@@ -429,7 +432,11 @@ mod tests {
                 size,
                 true,
             );
-            let mut address_space = [imported.handle.get(), 0, 0];
+            let mut address_space = [
+                imported.handle.get(),
+                crate::rm::NVOS33_FLAGS_MAPPING_DIRECT,
+                0,
+            ];
             target
                 .control(target.root, 0xd01, &mut address_space)
                 .unwrap();

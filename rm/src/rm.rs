@@ -1189,7 +1189,7 @@ const fn non_compressible_attr2(
 }
 
 /// `NVOS33_FLAGS_MAPPING` bits `16:15 = 1` (`NVOS33_FLAGS_MAPPING_DIRECT`, `nvos.h`).
-const NVOS33_FLAGS_MAPPING_DIRECT: u32 = 1 << 15;
+pub(crate) const NVOS33_FLAGS_MAPPING_DIRECT: u32 = 1 << 15;
 
 /// `NVOS33` flags for CPU mapping an allocation.
 ///
