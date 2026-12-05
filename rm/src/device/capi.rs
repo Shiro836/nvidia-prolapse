@@ -13,7 +13,7 @@ use super::{
 use crate::diag::diag;
 use crate::{
     gpu::{Push, SubmitStatus},
-    rm::{ByteSize, Error, GpuVa, Mapping, Result},
+    rm::{ByteSize, Error, GpuVa, Mapping, Result, SysmemCache},
     syncobj::{Foreign, SyncObj},
 };
 use nv_rm_core::conv::{u64_from_usize, usize_from_u32};
@@ -425,15 +425,18 @@ pub(super) enum Placement {
     VramCompressible,
     /// NV_RM_PLACEMENT_VRAM_POOL_BLOCK
     VramPoolBlock,
+    /// NV_RM_PLACEMENT_GART_GPU_CACHED
+    GartGpuCached,
 }
 impl TryFrom<u32> for Placement {
     type Error = Error;
     fn try_from(v: u32) -> Result<Self> {
         match v {
-            0 => Ok(Self::Vram),
-            1 => Ok(Self::Gart),
-            2 => Ok(Self::VramCompressible),
-            3 => Ok(Self::VramPoolBlock),
+            nv_rm_abi::NV_RM_PLACEMENT_VRAM => Ok(Self::Vram),
+            nv_rm_abi::NV_RM_PLACEMENT_GART => Ok(Self::Gart),
+            nv_rm_abi::NV_RM_PLACEMENT_VRAM_COMPRESSIBLE => Ok(Self::VramCompressible),
+            nv_rm_abi::NV_RM_PLACEMENT_VRAM_POOL_BLOCK => Ok(Self::VramPoolBlock),
+            nv_rm_abi::NV_RM_PLACEMENT_GART_GPU_CACHED => Ok(Self::GartGpuCached),
             _ => Err(Error::Contract(format!("unknown memory placement {v}"))),
         }
     }
@@ -505,16 +508,21 @@ pub(crate) unsafe extern "C" fn nv_rm_alloc(
                 }
                 s.device.allocate_pool_block()?
             }
-            Placement::Vram | Placement::Gart if kind != 0 => s.device.allocate_block_linear(
-                size,
-                alignment,
-                placement == Placement::Gart,
-                kind,
-            )?,
-            Placement::Vram | Placement::Gart => {
+            Placement::Vram | Placement::Gart | Placement::GartGpuCached if kind != 0 => {
+                let (system, cache) = match placement {
+                    Placement::Vram => (false, SysmemCache::GpuUncached),
+                    Placement::Gart => (true, SysmemCache::GpuUncached),
+                    Placement::GartGpuCached => (true, SysmemCache::GpuCached),
+                    Placement::VramCompressible | Placement::VramPoolBlock => {
+                        unreachable!("checked above")
+                    }
+                };
                 s.device
-                    .allocate_aligned(size, alignment, false, placement == Placement::Gart)?
+                    .allocate_block_linear(size, alignment, system, cache, kind)?
             }
+            Placement::Vram => s.device.allocate_aligned(size, alignment, false, false)?,
+            Placement::Gart => s.device.allocate_aligned(size, alignment, false, true)?,
+            Placement::GartGpuCached => s.device.allocate_gart_cached(size, alignment)?,
         };
         let id = next_id(s)?;
         let a = Allocation {

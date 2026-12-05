@@ -3680,6 +3680,7 @@ pub const NVKMD_MEM_CAN_MAP: nvkmd_mem_flags = 8;
 pub const NVKMD_MEM_SHARED: nvkmd_mem_flags = 16;
 pub const NVKMD_MEM_COHERENT: nvkmd_mem_flags = 32;
 pub const NVKMD_MEM_POOL_BLOCK: nvkmd_mem_flags = 64;
+pub const NVKMD_MEM_GPU_CACHED: nvkmd_mem_flags = 128;
 pub type nvkmd_mem_flags = ::core::ffi::c_uint;
 pub const NVKMD_MEM_MAP_RD: nvkmd_mem_map_flags = 1;
 pub const NVKMD_MEM_MAP_WR: nvkmd_mem_map_flags = 2;

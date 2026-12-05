@@ -853,6 +853,21 @@ pub(crate) fn modern_host(channel: u32) -> Result<bool> {
         .into()),
     }
 }
+/// Host `MEM_OP` packet for `operation` (bits 31:27 of `MEM_OP_B` / `MEM_OP_D`).
+/// Public headers `cl{a0,a1,b0,c0,c3,c4,c5,c8}6f.h`: `0xa06f`/`0xa16f` use
+/// `MEM_OP_A..B` (`0x28`), `0xb06f` uses `MEM_OP_C..D` (`0x30`), and `0xc06f`+
+/// precede `MEM_OP_D` with `MEM_OP_A..C` (`0x28`, 4 words).
+fn host_mem_op(words: &mut Vec<u32>, channel: u32, operation: u32) -> Result<()> {
+    modern_host(channel)?;
+    if matches!(channel, 0xa06f | 0xa16f) {
+        method(words, 0, 0x28, &[0, operation << 27]);
+    } else if channel == 0xb06f {
+        method(words, 0, 0x30, &[0, operation << 27]);
+    } else {
+        method(words, 0, 0x28, &[0, 0, 0, operation << 27]);
+    }
+    Ok(())
+}
 fn host_visibility(words: &mut Vec<u32>, channel: u32) -> Result<()> {
     modern_host(channel)?;
     if channel == 0xa06f {
@@ -862,14 +877,15 @@ fn host_visibility(words: &mut Vec<u32>, channel: u32) -> Result<()> {
     else {
         method(words, 0, 0x78, &[0]);
     }
-    if matches!(channel, 0xa06f | 0xa16f) {
-        method(words, 0, 0x28, &[0, 5 << 27]);
-    } else if channel == 0xb06f {
-        method(words, 0, 0x30, &[0, 5 << 27]);
-    } else {
-        method(words, 0, 0x28, &[0, 0, 0, 5 << 27]);
-    }
-    Ok(())
+    host_mem_op(words, channel, 5)
+}
+/// Invalidate GPU L2 lines backed by system and peer memory before a batch's
+/// command buffers run so CPU writes preceding submission are visible to GPU
+/// reads of `GPU_CACHEABLE_YES` system memory (`L2_SYSMEM_INVALIDATE = 0x0e`,
+/// `L2_PEERMEM_INVALIDATE = 0x0d`, public `cl{a0,a1,b0,c0,c3,c4,c5,c8}6f.h`).
+fn host_l2_sysmem_invalidate(words: &mut Vec<u32>, channel: u32) -> Result<()> {
+    host_mem_op(words, channel, 0x0e)?;
+    host_mem_op(words, channel, 0x0d)
 }
 fn host_semaphore(
     words: &mut Vec<u32>,
@@ -1061,6 +1077,10 @@ pub(crate) struct Queue {
     /// Compute class without 3D on this channel: every batch's tail starts
     /// with a compute-class WAIT_FOR_IDLE (see `submit_encoded`).
     compute_only: bool,
+    /// Discrete GPU with `SUPPORT_CACHED_SYSMEM`: batches carrying command
+    /// buffers open with L2 system/peer invalidation so GPU-cached system
+    /// memory sees prior host writes.
+    cached_sysmem: bool,
     error_notifier: rm::Mapping,
     ring: rm::Mapping,
     _ring_gpu: GpuMapping,
@@ -1242,6 +1262,26 @@ fn completion_tail_offset(words: usize) -> Result<usize> {
         .filter(|offset| *offset >= TAIL_PREFIX_BYTES)
         .ok_or_else(too_large)?;
     Ok(offset)
+}
+
+/// Wait acquires followed by L2 system/peer invalidation when the submission
+/// executes command buffers on a GPU with cached system memory. Ordering the
+/// invalidation after acquires ensures host writes synchronized through a
+/// waited timeline semaphore are visible before the command buffers run.
+fn prefix_methods(
+    words: &mut Vec<u32>,
+    channel: u32,
+    native64: bool,
+    waits: &[SemaphoreOp],
+    invalidate_sysmem_l2: bool,
+) -> Result<()> {
+    for op in waits {
+        encode_op(words, channel, native64, *op)?;
+    }
+    if invalidate_sysmem_l2 {
+        host_l2_sysmem_invalidate(words, channel)?;
+    }
+    Ok(())
 }
 
 /// Visibility + signal releases for a batch (empty signal list: visibility only).
@@ -1787,6 +1827,7 @@ impl Queue {
             sequence: AtomicU64::new(0),
             lost: AtomicBool::new(false),
         });
+        let cached_sysmem = device.supports_cached_sysmem()?;
         Ok(Self {
             _events: channel_events,
             userd,
@@ -1795,6 +1836,7 @@ impl Queue {
             _channel: channel,
             subcontext,
             compute_only: mask & 16 != 0 && mask & 4 == 0,
+            cached_sysmem,
             error_notifier,
             ring,
             _ring_gpu: ring_gpu,
@@ -2117,9 +2159,13 @@ impl Queue {
         scratch.prefix.clear();
         scratch.signals.clear();
         scratch.tail.clear();
-        for op in waits {
-            encode_op(&mut scratch.prefix, self.channel_class, slot_native64, *op)?;
-        }
+        prefix_methods(
+            &mut scratch.prefix,
+            self.channel_class,
+            slot_native64,
+            waits,
+            self.cached_sysmem && !pushes.is_empty(),
+        )?;
         if self.compute_only {
             // A channel with the compute class alone completes a batch the
             // way the proprietary driver completes its compute queue's

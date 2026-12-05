@@ -14,9 +14,10 @@
 use std::ffi::{c_int, c_void};
 
 use nv_rm_abi::{
-    NV_RM_PLACEMENT_GART, NV_RM_PLACEMENT_VRAM, NV_RM_PLACEMENT_VRAM_COMPRESSIBLE,
-    NV_RM_PLACEMENT_VRAM_POOL_BLOCK, NvRmAllocation, NvRmMemoryId, nv_rm_alloc, nv_rm_export,
-    nv_rm_free, nv_rm_import, nv_rm_is_lost, nv_rm_map, nv_rm_unmap,
+    NV_RM_PLACEMENT_GART, NV_RM_PLACEMENT_GART_GPU_CACHED, NV_RM_PLACEMENT_VRAM,
+    NV_RM_PLACEMENT_VRAM_COMPRESSIBLE, NV_RM_PLACEMENT_VRAM_POOL_BLOCK, NvRmAllocation,
+    NvRmMemoryId, nv_rm_alloc, nv_rm_export, nv_rm_free, nv_rm_import, nv_rm_is_lost, nv_rm_map,
+    nv_rm_unmap,
 };
 use nv_rm_core::ByteSize;
 use nvkmd_rm_logic::memory::{self, MemError, MemFlags, Placement, PteKind, Tiled, TiledError};
@@ -284,6 +285,7 @@ fn alloc(
         Placement::Gart => NV_RM_PLACEMENT_GART,
         Placement::VramCompressible => NV_RM_PLACEMENT_VRAM_COMPRESSIBLE,
         Placement::VramPoolBlock => NV_RM_PLACEMENT_VRAM_POOL_BLOCK,
+        Placement::GartGpuCached => NV_RM_PLACEMENT_GART_GPU_CACHED,
     };
     let mut allocation = NvRmAllocation::default();
     // SAFETY: the device's live RM device; `allocation` is a writable local.

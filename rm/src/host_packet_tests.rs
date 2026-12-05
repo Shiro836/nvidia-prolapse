@@ -5,7 +5,9 @@
 //! Fixture SHA256: 0ae5e540d6ac4e3a4a592374167d08a7543fdaa0bad458350c48183f826a6a0b.
 //! The later channel classes use the audited Turing-compatible host methods;
 //! the oracle directly verifies the six headers above, not later GPU hardware.
-use super::{host_semaphore, host_visibility};
+use super::{
+    SemaphoreOp, host_l2_sysmem_invalidate, host_semaphore, host_visibility, prefix_methods,
+};
 
 type SemGolden = (u32, bool, u64, u64, bool, bool, &'static [u32]);
 #[rustfmt::skip]
@@ -154,6 +156,66 @@ fn public_header_visibility_goldens() {
     }
 }
 #[test]
+fn public_header_l2_sysmem_invalidate_goldens() {
+    const KEPLER: &[u32] = &[0x2002_000a, 0, 0x7000_0000, 0x2002_000a, 0, 0x6800_0000];
+    const MAXWELL: &[u32] = &[0x2002_000c, 0, 0x7000_0000, 0x2002_000c, 0, 0x6800_0000];
+    const PASCAL_PLUS: &[u32] = &[
+        0x2004_000a,
+        0,
+        0,
+        0,
+        0x7000_0000,
+        0x2004_000a,
+        0,
+        0,
+        0,
+        0x6800_0000,
+    ];
+    let cases: &[(u32, &[u32])] = &[
+        (0xa06f, KEPLER),
+        (0xa16f, KEPLER),
+        (0xb06f, MAXWELL),
+        (0xc06f, PASCAL_PLUS),
+        (0xc36f, PASCAL_PLUS),
+        (0xc46f, PASCAL_PLUS),
+        (0xc56f, PASCAL_PLUS),
+        (0xc76f, PASCAL_PLUS),
+        (0xc86f, PASCAL_PLUS),
+        (0xc96f, PASCAL_PLUS),
+        (0xca6f, PASCAL_PLUS),
+    ];
+    for &(class, expected) in cases {
+        let mut words = vec![0xfeedface];
+        host_l2_sysmem_invalidate(&mut words, class).unwrap();
+        assert_eq!(words[0], 0xfeedface);
+        assert_eq!(&words[1..], expected, "class={class:x}");
+    }
+}
+#[test]
+fn prefix_places_l2_invalidate_after_waits_and_omits_when_disabled() {
+    let waits = [SemaphoreOp::AcquireTimeline(0x1000, 7)];
+    let mut empty = Vec::new();
+    prefix_methods(&mut empty, 0xc96f, true, &[], false).unwrap();
+    assert!(empty.is_empty());
+
+    let mut inv_only = Vec::new();
+    prefix_methods(&mut inv_only, 0xc96f, true, &[], true).unwrap();
+    let mut expected_inv = Vec::new();
+    host_l2_sysmem_invalidate(&mut expected_inv, 0xc96f).unwrap();
+    assert_eq!(inv_only, expected_inv);
+
+    let mut waits_only = Vec::new();
+    prefix_methods(&mut waits_only, 0xc96f, true, &waits, false).unwrap();
+    let mut expected_wait = Vec::new();
+    host_semaphore(&mut expected_wait, 0xc96f, true, 0x1000, 7, true, false).unwrap();
+    assert_eq!(waits_only, expected_wait);
+
+    let mut combined = Vec::new();
+    prefix_methods(&mut combined, 0xc96f, true, &waits, true).unwrap();
+    expected_wait.extend_from_slice(&expected_inv);
+    assert_eq!(combined, expected_wait);
+}
+#[test]
 fn invalid_host_contracts_leave_packets_unchanged() {
     for class in [
         0xa06f, 0xa16f, 0xb06f, 0xc06f, 0xc36f, 0xc46f, 0xc56f, 0xc86f, 0xc96f, 0xca6f,
@@ -173,6 +235,7 @@ fn invalid_host_contracts_leave_packets_unchanged() {
         let mut words = vec![0xfeedface];
         assert!(host_semaphore(&mut words, class, false, 0, 0, false, false).is_err());
         assert!(host_visibility(&mut words, class).is_err());
+        assert!(host_l2_sysmem_invalidate(&mut words, class).is_err());
         assert_eq!(words, [0xfeedface]);
     }
 }

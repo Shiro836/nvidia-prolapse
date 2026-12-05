@@ -265,7 +265,7 @@ pub const NV_RM_ENGINE_M2MF: u32 = 0x8;
 pub const NV_RM_ENGINE_COMPUTE: u32 = 0x10;
 /// [`nv_rm_alloc`] placement: device memory.
 pub const NV_RM_PLACEMENT_VRAM: u32 = 0;
-/// [`nv_rm_alloc`] placement: system memory.
+/// [`nv_rm_alloc`] placement: system memory, GPU-uncached.
 pub const NV_RM_PLACEMENT_GART: u32 = 1;
 /// Device-local, never CPU-mapped or exported: RM is asked for compression and
 /// big pages (`NVOS32` `COMPR ANY | PAGE_SIZE BIG`), as the stock driver does. RM
@@ -280,6 +280,12 @@ pub const NV_RM_PLACEMENT_VRAM_COMPRESSIBLE: u32 = 2;
 /// exactly 2 MiB and the kind 0; [`nv_rm_map`] fails on it, and it binds whole
 /// at a 2 MiB aligned VA.
 pub const NV_RM_PLACEMENT_VRAM_POOL_BLOCK: u32 = 3;
+/// [`nv_rm_alloc`] placement: CPU-cached system memory that is GPU-cached
+/// (`NVOS32_ATTR2_GPU_CACHEABLE_YES`, `nvos.h`) on discrete GPUs whose RM
+/// reports `NV0080_CTRL_FB_CAPS_SUPPORT_CACHED_SYSMEM` (`ctrl0080fb.h`), and
+/// GPU-uncached otherwise. For host-visible data allocations; command streams,
+/// rings and polled synchronization memory use [`NV_RM_PLACEMENT_GART`].
+pub const NV_RM_PLACEMENT_GART_GPU_CACHED: u32 = 4;
 /// Start of the VA window the caller owns, `[16 GiB, 1 TiB)`; the backend's
 /// internal mappings stay below it.
 pub const NV_RM_VA_START: u64 = 0x0004_0000_0000;

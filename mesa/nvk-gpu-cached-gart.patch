@@ -1,0 +1,158 @@
+nvk: GPU-cached system memory for host-visible data allocations and HOST_BIT L2 invalidation.
+
+Descriptor pools, indirect execution sets and public Vulkan system-memory
+allocations (nvk_device_memory.c) are host-visible data read by shaders and
+copy engines.  With GPU_CACHEABLE_NO, every read crosses PCIe uncached; the
+proprietary driver (libnvidia-eglcore 615.78.08) allocates host-visible
+system-memory data with NVOS32_ATTR2_GPU_CACHEABLE_YES while keeping command
+streams, GPFIFO rings and polled completion/sync memory GPU-uncached, and
+invalidates L2 system/peer lines at the start of submissions carrying command
+buffers.
+
+Add NVKMD_MEM_GPU_CACHED so backends whose RM supports cached system memory
+on a discrete GPU can grant GPU_CACHEABLE_YES for descriptor pools, indirect
+execution sets and public Vulkan system-memory allocations while keeping
+command pools, memory streams, events and query pools GPU-uncached.  Also
+emit L2_SYSMEM_INVALIDATE in nvk_cmd_invalidate_deps() when a barrier has
+VK_PIPELINE_STAGE_2_HOST_BIT in srcStageMask, so host writes synchronized
+mid-submission (vkCmdWaitEvents2 / HOST_BIT barriers) become visible before
+downstream L1/texture/constant invalidations.
+
+diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
+index dc56cc1c8b8..223f6c1fe5b 100644
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.c
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
+@@ -22,6 +22,7 @@
+ 
+ #include "clb097.h"
+ #include "clb197.h"
++#include "clc097.h"
+ #include "clcb97.h"
+ #include "clce97.h"
+ #include "nv_push_cl906f.h"
+@@ -1244,6 +1245,8 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+          const VkMemoryBarrier2 *bar = &dep->pMemoryBarriers[i];
+          barriers |= nvk_barrier_invalidates(bar->dstStageMask,
+                                              bar->dstAccessMask);
++         if (bar->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT)
++            barriers |= NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM;
+       }
+ 
+       for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
+@@ -1251,6 +1254,9 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+          barriers |= nvk_barrier_invalidates(bar->dstStageMask,
+                                              bar->dstAccessMask);
+ 
++         if (bar->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT)
++            barriers |= NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM;
++
+          if (bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
+             barriers |= NVK_BARRIER_HOST_WFI_FLUSH_SYSMEM;
+       }
+@@ -1260,6 +1266,9 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+          barriers |= nvk_barrier_invalidates(bar->dstStageMask,
+                                              bar->dstAccessMask);
+ 
++         if (bar->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT)
++            barriers |= NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM;
++
+          if (bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
+             barriers |= NVK_BARRIER_HOST_WFI_FLUSH_SYSMEM;
+       }
+@@ -1282,7 +1291,28 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+    if (!barriers)
+       return;
+ 
+-   struct nv_push *p = nvk_cmd_buffer_push(cmd, 24);
++   struct nv_push *p = nvk_cmd_buffer_push(cmd, 30);
++
++   /* Make host writes synchronized mid-submission (vkCmdWaitEvents /
++    * HOST_BIT barriers) visible to GPU-cached system memory before the
++    * downstream L1/texture/constant invalidations below.
++    */
++   if (barriers & NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM) {
++      uint32_t last_subchannel = nvk_cmd_buffer_last_subchannel(cmd);
++      if (pdev->info.cls_eng3d >= PASCAL_A) {
++         __push_mthd(p, last_subchannel, NVC86F_MEM_OP_A);
++         P_NVC86F_MEM_OP_A(p, {});
++         P_NVC86F_MEM_OP_B(p, 0);
++         P_NVC86F_MEM_OP_C(p, { .membar_type = 0 });
++         P_NVC86F_MEM_OP_D(p, { .operation = OPERATION_L2_SYSMEM_INVALIDATE });
++      } else if (pdev->info.cls_eng3d >= MAXWELL_B) {
++         __push_mthd(p, last_subchannel, NVC86F_MEM_OP_D);
++         P_NVC86F_MEM_OP_D(p, { .operation = OPERATION_L2_SYSMEM_INVALIDATE });
++      } else {
++         __push_mthd(p, last_subchannel, NV906F_MEM_OP_B);
++         P_NV906F_MEM_OP_B(p, { .operation = OPERATION_L2_SYSMEM_INVALIDATE });
++      }
++   }
+ 
+    if (barriers & NVK_BARRIER_INVALIDATE_TEX_DATA) {
+       if (pdev->info.cls_eng3d >= MAXWELL_A) {
+diff --git a/src/nouveau/vulkan/nvk_descriptor_set.c b/src/nouveau/vulkan/nvk_descriptor_set.c
+index 9ae2d851a2a..50a6f1bfff6 100644
+--- a/src/nouveau/vulkan/nvk_descriptor_set.c
++++ b/src/nouveau/vulkan/nvk_descriptor_set.c
+@@ -736,10 +736,11 @@ nvk_CreateDescriptorPool(VkDevice _device,
+             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+          }
+       } else {
+-         /* Descriptor sets are written by the CPU: system memory, never
+-          * video memory through BAR1. */
++         /* Descriptor sets are written by the CPU: GPU-cached system memory,
++          * never video memory through BAR1. */
+          result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base,
+-                                             mem_size, 0, NVKMD_MEM_GART,
++                                             mem_size, 0,
++                                             NVKMD_MEM_GART | NVKMD_MEM_GPU_CACHED,
+                                              NVKMD_MEM_MAP_WR, &pool->mem);
+          if (result != VK_SUCCESS) {
+             nvk_destroy_descriptor_pool(dev, pAllocator, pool);
+diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
+index c035c471269..9c2516d272c 100644
+--- a/src/nouveau/vulkan/nvk_device_memory.c
++++ b/src/nouveau/vulkan/nvk_device_memory.c
+@@ -51,7 +51,7 @@ nvk_memory_type_flags(const VkMemoryType *type,
+       else
+          flags = NVKMD_MEM_LOCAL;
+    else
+-      flags = NVKMD_MEM_GART;
++      flags = NVKMD_MEM_GART | NVKMD_MEM_GPU_CACHED;
+ 
+    if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+       flags |= NVKMD_MEM_CAN_MAP;
+diff --git a/src/nouveau/vulkan/nvk_indirect_execution_set.c b/src/nouveau/vulkan/nvk_indirect_execution_set.c
+index 0360ffe26a6..f574e1c9da8 100644
+--- a/src/nouveau/vulkan/nvk_indirect_execution_set.c
++++ b/src/nouveau/vulkan/nvk_indirect_execution_set.c
+@@ -309,9 +309,10 @@ nvk_CreateIndirectExecutionSetEXT(VkDevice _device,
+    ies->stride_B = align(ies->stride_B, pdev->info.nc_atom_size_B);
+ 
+    size_t size = ies->count * (size_t)ies->stride_B;
+-   /* Written by the CPU: system memory, never video memory through BAR1. */
++   /* Written by the CPU: GPU-cached system memory, never video memory through BAR1. */
+    result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base,
+-                                       size, 0, NVKMD_MEM_GART,
++                                       size, 0,
++                                       NVKMD_MEM_GART | NVKMD_MEM_GPU_CACHED,
+                                        NVKMD_MEM_MAP_WR, &ies->mem);
+    if (result != VK_SUCCESS) {
+       vk_object_free(&dev->vk, pAllocator, ies);
+diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
+index f0628154d51..f2859a456f8 100644
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.h
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
+@@ -62,6 +62,13 @@ enum nvkmd_mem_flags {
+     * or shared (backends that offer it only).
+     */
+    NVKMD_MEM_POOL_BLOCK = 1 << 6,
++
++   /** Host-visible system memory cached in the GPU L2 (backends whose RM
++    * supports cached system memory and that invalidate L2 on submission).
++    * For data allocations only; command streams, events and queries stay
++    * GPU-uncached.
++    */
++   NVKMD_MEM_GPU_CACHED = 1 << 7,
+ };
+ 
+ #define NVKMD_POOL_BLOCK_SIZE (UINT64_C(2) << 20)

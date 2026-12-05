@@ -124,34 +124,41 @@ system memory: mem flags=0x2a size=0x1000 bind_align=4096 va=[0x7ffffff000, +0x1
 nv_rm_va_free(mappings [1000], va=0x7ffffff000, size=0x1000) = 0
 release(va=0x7ffffff000, size=0x1000)
 nv_rm_free(55) = 0
--- mappable device memory
-nv_rm_alloc(size=0x10000, align=0x10000, placement=0, kind=0x0, tile=0) = 0 (memory 56)
-nv_rm_bind(memory 56, offset=0x0, size=0x10000, va=0x7fffff0000, kind=0x0) = 0 (mapping 1001)
-mappable device memory: mem flags=0x2d size=0x10000 bind_align=4096 va=[0x7fffff0000, +0x10000) kind=0x0 va_flags=0x0
-nv_rm_va_free(mappings [1001], va=0x7fffff0000, size=0x10000) = 0
-release(va=0x7fffff0000, size=0x10000)
+-- gpu-cached system memory
+nv_rm_alloc(size=0x1000, align=0x1000, placement=4, kind=0x0, tile=0) = 0 (memory 56)
+nv_rm_bind(memory 56, offset=0x0, size=0x1000, va=0x7ffffff000, kind=0x0) = 0 (mapping 1001)
+gpu-cached system memory: mem flags=0xaa size=0x1000 bind_align=4096 va=[0x7ffffff000, +0x1000) kind=0x0 va_flags=0x0
+nv_rm_va_free(mappings [1001], va=0x7ffffff000, size=0x1000) = 0
+release(va=0x7ffffff000, size=0x1000)
 nv_rm_free(56) = 0
--- private device memory
-nv_rm_alloc(size=0x20000, align=0x10000, placement=2, kind=0x0, tile=0) = 0 (memory 57)
-nv_rm_bind(memory 57, offset=0x0, size=0x20000, va=0x7ffffe0000, kind=0x0) = 0 (mapping 1002)
-private device memory: mem flags=0x25 size=0x20000 bind_align=4096 va=[0x7ffffe0000, +0x20000) kind=0x0 va_flags=0x0
-nv_rm_va_free(mappings [1002], va=0x7ffffe0000, size=0x20000) = 0
-release(va=0x7ffffe0000, size=0x20000)
+-- mappable device memory
+nv_rm_alloc(size=0x10000, align=0x10000, placement=0, kind=0x0, tile=0) = 0 (memory 57)
+nv_rm_bind(memory 57, offset=0x0, size=0x10000, va=0x7fffff0000, kind=0x0) = 0 (mapping 1002)
+mappable device memory: mem flags=0x2d size=0x10000 bind_align=4096 va=[0x7fffff0000, +0x10000) kind=0x0 va_flags=0x0
+nv_rm_va_free(mappings [1002], va=0x7fffff0000, size=0x10000) = 0
+release(va=0x7fffff0000, size=0x10000)
 nv_rm_free(57) = 0
--- shared device memory
-nv_rm_alloc(size=0x10000, align=0x200000, placement=0, kind=0x0, tile=0) = 0 (memory 58)
-nv_rm_bind(memory 58, offset=0x0, size=0x10000, va=0x7fffe00000, kind=0x0) = 0 (mapping 1003)
-shared device memory: mem flags=0x35 size=0x10000 bind_align=4096 va=[0x7fffe00000, +0x10000) kind=0x0 va_flags=0x0
-nv_rm_va_free(mappings [1003], va=0x7fffe00000, size=0x10000) = 0
-release(va=0x7fffe00000, size=0x10000)
+-- private device memory
+nv_rm_alloc(size=0x20000, align=0x10000, placement=2, kind=0x0, tile=0) = 0 (memory 58)
+nv_rm_bind(memory 58, offset=0x0, size=0x20000, va=0x7ffffe0000, kind=0x0) = 0 (mapping 1003)
+private device memory: mem flags=0x25 size=0x20000 bind_align=4096 va=[0x7ffffe0000, +0x20000) kind=0x0 va_flags=0x0
+nv_rm_va_free(mappings [1003], va=0x7ffffe0000, size=0x20000) = 0
+release(va=0x7ffffe0000, size=0x20000)
 nv_rm_free(58) = 0
--- pool block
-nv_rm_alloc(size=0x200000, align=0x200000, placement=3, kind=0x0, tile=0) = 0 (memory 59)
-nv_rm_bind(memory 59, offset=0x0, size=0x200000, va=0x7fffe00000, kind=0x0) = 0 (mapping 1004)
-pool block: mem flags=0x60 size=0x200000 bind_align=4096 va=[0x7fffe00000, +0x200000) kind=0x0 va_flags=0x0
-nv_rm_va_free(mappings [1004], va=0x7fffe00000, size=0x200000) = 0
-release(va=0x7fffe00000, size=0x200000)
+-- shared device memory
+nv_rm_alloc(size=0x10000, align=0x200000, placement=0, kind=0x0, tile=0) = 0 (memory 59)
+nv_rm_bind(memory 59, offset=0x0, size=0x10000, va=0x7fffe00000, kind=0x0) = 0 (mapping 1004)
+shared device memory: mem flags=0x35 size=0x10000 bind_align=4096 va=[0x7fffe00000, +0x10000) kind=0x0 va_flags=0x0
+nv_rm_va_free(mappings [1004], va=0x7fffe00000, size=0x10000) = 0
+release(va=0x7fffe00000, size=0x10000)
 nv_rm_free(59) = 0
+-- pool block
+nv_rm_alloc(size=0x200000, align=0x200000, placement=3, kind=0x0, tile=0) = 0 (memory 60)
+nv_rm_bind(memory 60, offset=0x0, size=0x200000, va=0x7fffe00000, kind=0x0) = 0 (mapping 1005)
+pool block: mem flags=0x60 size=0x200000 bind_align=4096 va=[0x7fffe00000, +0x200000) kind=0x0 va_flags=0x0
+nv_rm_va_free(mappings [1005], va=0x7fffe00000, size=0x200000) = 0
+release(va=0x7fffe00000, size=0x200000)
+nv_rm_free(60) = 0
 -- pool block outside its contract
 pool block of 1 MiB: Err(-13)
 -- RM allocation fails
@@ -160,48 +167,48 @@ RM allocation fails: Err(-2)
 -- device memory too large to round
 device memory too large to round: Err(-2)
 -- no modifier
-nv_rm_alloc(size=0x10000, align=0x10000, placement=2, kind=0x0, tile=0) = 0 (memory 60)
-nv_rm_bind(memory 60, offset=0x0, size=0x10000, va=0x7fffff0000, kind=0x0) = 0 (mapping 1005)
+nv_rm_alloc(size=0x10000, align=0x10000, placement=2, kind=0x0, tile=0) = 0 (memory 61)
+nv_rm_bind(memory 61, offset=0x0, size=0x10000, va=0x7fffff0000, kind=0x0) = 0 (mapping 1006)
 no modifier: mem flags=0x25 size=0x10000 bind_align=4096 va=[0x7fffff0000, +0x10000) kind=0x0 va_flags=0x0
-nv_rm_va_free(mappings [1005], va=0x7fffff0000, size=0x10000) = 0
-release(va=0x7fffff0000, size=0x10000)
-nv_rm_free(60) = 0
--- generic kind, block height 2
-nv_rm_alloc(size=0x10000, align=0x10000, placement=0, kind=0x6, tile=0) = 0 (memory 61)
-nv_rm_bind(memory 61, offset=0x0, size=0x10000, va=0x7fffff0000, kind=0x6) = 0 (mapping 1006)
-generic kind, block height 2: mem flags=0x25 size=0x10000 bind_align=4096 va=[0x7fffff0000, +0x10000) kind=0x6 va_flags=0x0
 nv_rm_va_free(mappings [1006], va=0x7fffff0000, size=0x10000) = 0
 release(va=0x7fffff0000, size=0x10000)
 nv_rm_free(61) = 0
+-- generic kind, block height 2
+nv_rm_alloc(size=0x10000, align=0x10000, placement=0, kind=0x6, tile=0) = 0 (memory 62)
+nv_rm_bind(memory 62, offset=0x0, size=0x10000, va=0x7fffff0000, kind=0x6) = 0 (mapping 1007)
+generic kind, block height 2: mem flags=0x25 size=0x10000 bind_align=4096 va=[0x7fffff0000, +0x10000) kind=0x6 va_flags=0x0
+nv_rm_va_free(mappings [1007], va=0x7fffff0000, size=0x10000) = 0
+release(va=0x7fffff0000, size=0x10000)
+nv_rm_free(62) = 0
 -- block height past the 2D modifier
 block height past the 2D modifier: -8
 -- kind other than the generic one
 kind other than the generic one: -8
 -- import
-nv_rm_import(fd=22) = 0 (memory 62, size 0x20000)
-nv_rm_bind(memory 62, offset=0x0, size=0x20000, va=0x7ffffe0000, kind=0x0) = 0 (mapping 1007)
+nv_rm_import(fd=22) = 0 (memory 63, size 0x20000)
+nv_rm_bind(memory 63, offset=0x0, size=0x20000, va=0x7ffffe0000, kind=0x0) = 0 (mapping 1008)
 import: mem flags=0x39 size=0x20000 bind_align=4096 va=[0x7ffffe0000, +0x20000) kind=0x0 va_flags=0x0
-nv_rm_export(62) = 0
+nv_rm_export(63) = 0
 export: Ok(123)
-nv_rm_export(62) = -10
+nv_rm_export(63) = -10
 export fails: Err(-10)
-nv_rm_va_free(mappings [1007], va=0x7ffffe0000, size=0x20000) = 0
+nv_rm_va_free(mappings [1008], va=0x7ffffe0000, size=0x20000) = 0
 release(va=0x7ffffe0000, size=0x20000)
-nv_rm_free(62) = 0
+nv_rm_free(63) = 0
 -- import fails
 nv_rm_import(fd=22) = -1000072003
 import fails: Err(-1000072003)
 -- maps
-nv_rm_alloc(size=0x1000, align=0x1000, placement=1, kind=0x0, tile=0) = 0 (memory 63)
-nv_rm_bind(memory 63, offset=0x0, size=0x1000, va=0x7ffffff000, kind=0x0) = 0 (mapping 1008)
-nv_rm_map(63) = 0 (0x12345000)
+nv_rm_alloc(size=0x1000, align=0x1000, placement=1, kind=0x0, tile=0) = 0 (memory 64)
+nv_rm_bind(memory 64, offset=0x0, size=0x1000, va=0x7ffffff000, kind=0x0) = 0 (mapping 1009)
+nv_rm_map(64) = 0 (0x12345000)
 map, map: 0x12345000, 0x12345000
-nv_rm_unmap(63) = 0
+nv_rm_unmap(64) = 0
 overmap: -8
-log handle: 63
-nv_rm_va_free(mappings [1008], va=0x7ffffff000, size=0x1000) = 0
+log handle: 64
+nv_rm_va_free(mappings [1009], va=0x7ffffff000, size=0x1000) = 0
 release(va=0x7ffffff000, size=0x1000)
-nv_rm_free(63) = 0
+nv_rm_free(64) = 0
 -- reservations
 sparse: Err(-8)
 empty: Err(-2)
@@ -221,31 +228,31 @@ release(va=0x7fffff0000, size=0x2000)
 nv_rm_va_free(mappings [], va=0xfffffff000, size=0x1000) = 0
 release(va=0xfffffff000, size=0x1000)
 -- binds
-nv_rm_alloc(size=0x10000, align=0x1000, placement=1, kind=0x0, tile=0) = 0 (memory 64)
-nv_rm_bind(memory 64, offset=0x0, size=0x10000, va=0x7fffff0000, kind=0x0) = 0 (mapping 1009)
-nv_rm_bind(memory 64, offset=0x8000, size=0x4000, va=0x7ffffe8000, kind=0x6) = 0 (mapping 1010)
-nv_rm_bind(memory 64, offset=0x0, size=0x4000, va=0x7ffffe0000, kind=0x6) = 0 (mapping 1011)
-nv_rm_bind(memory 64, offset=0x4000, size=0x4000, va=0x7ffffe4000, kind=0x6) = 0 (mapping 1012)
+nv_rm_alloc(size=0x10000, align=0x1000, placement=1, kind=0x0, tile=0) = 0 (memory 65)
+nv_rm_bind(memory 65, offset=0x0, size=0x10000, va=0x7fffff0000, kind=0x0) = 0 (mapping 1010)
+nv_rm_bind(memory 65, offset=0x8000, size=0x4000, va=0x7ffffe8000, kind=0x6) = 0 (mapping 1011)
+nv_rm_bind(memory 65, offset=0x0, size=0x4000, va=0x7ffffe0000, kind=0x6) = 0 (mapping 1012)
+nv_rm_bind(memory 65, offset=0x4000, size=0x4000, va=0x7ffffe4000, kind=0x6) = 0 (mapping 1013)
 bind past the memory: -8
 partial unbind: -8
 empty unbind: -8
 unbind past the reservation: -8
-nv_rm_unbind(mapping 1010) = 0
 nv_rm_unbind(mapping 1011) = 0
 nv_rm_unbind(mapping 1012) = 0
+nv_rm_unbind(mapping 1013) = 0
 unbind of three bindings: 0
-nv_rm_bind(memory 64, offset=0x0, size=0x4000, va=0x7ffffe0000, kind=0x6) = -2
+nv_rm_bind(memory 65, offset=0x0, size=0x4000, va=0x7ffffe0000, kind=0x6) = -2
 RM bind fails: -2
-nv_rm_bind(memory 64, offset=0x0, size=0x4000, va=0x7ffffe0000, kind=0x6) = 0 (mapping 1013)
-nv_rm_bind(memory 64, offset=0x0, size=0x4000, va=0x7ffffe4000, kind=0x6) = 0 (mapping 1014)
-nv_rm_unbind(mapping 1013) = -3
+nv_rm_bind(memory 65, offset=0x0, size=0x4000, va=0x7ffffe0000, kind=0x6) = 0 (mapping 1014)
+nv_rm_bind(memory 65, offset=0x0, size=0x4000, va=0x7ffffe4000, kind=0x6) = 0 (mapping 1015)
+nv_rm_unbind(mapping 1014) = -3
 RM unbind fails: -3
-nv_rm_va_free(mappings [1013, 1014], va=0x7ffffe0000, size=0x10000) = 0
+nv_rm_va_free(mappings [1014, 1015], va=0x7ffffe0000, size=0x10000) = 0
 release(va=0x7ffffe0000, size=0x10000)
-VA free hands over [1013, 1014]
-nv_rm_va_free(mappings [1009], va=0x7fffff0000, size=0x10000) = 0
+VA free hands over [1014, 1015]
+nv_rm_va_free(mappings [1010], va=0x7fffff0000, size=0x10000) = 0
 release(va=0x7fffff0000, size=0x10000)
-nv_rm_free(64) = 0
+nv_rm_free(65) = 0
 nv_rm_close(42)
 close(3) = 0
 close(3) = 0

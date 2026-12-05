@@ -77,7 +77,7 @@ typedef struct NvRmDevice NvRmDevice;
 #define NV_RM_PLACEMENT_VRAM 0
 
 /**
- * [`nv_rm_alloc`] placement: system memory.
+ * [`nv_rm_alloc`] placement: system memory, GPU-uncached.
  */
 #define NV_RM_PLACEMENT_GART 1
 
@@ -99,6 +99,15 @@ typedef struct NvRmDevice NvRmDevice;
  * at a 2 MiB aligned VA.
  */
 #define NV_RM_PLACEMENT_VRAM_POOL_BLOCK 3
+
+/**
+ * [`nv_rm_alloc`] placement: CPU-cached system memory that is GPU-cached
+ * (`NVOS32_ATTR2_GPU_CACHEABLE_YES`, `nvos.h`) on discrete GPUs whose RM
+ * reports `NV0080_CTRL_FB_CAPS_SUPPORT_CACHED_SYSMEM` (`ctrl0080fb.h`), and
+ * GPU-uncached otherwise. For host-visible data allocations; command streams,
+ * rings and polled synchronization memory use [`NV_RM_PLACEMENT_GART`].
+ */
+#define NV_RM_PLACEMENT_GART_GPU_CACHED 4
 
 /**
  * Start of the VA window the caller owns, `[16 GiB, 1 TiB)`; the backend's

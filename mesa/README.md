@@ -138,6 +138,13 @@ scratch are system memory; root descriptor tables, QMDs and push descriptor sets
 GPU with inline-to-memory from the pushbuffer into video memory the CPU never maps (system memory
 there costs 3.4x GPU time on a dispatch-heavy command buffer); the zero page is zeroed through the
 upload queue.
+`nvk-gpu-cached-gart.patch`: host-visible system-memory data allocations (descriptor pools,
+indirect execution sets and public Vulkan system-memory `VkDeviceMemory`) request
+`NVKMD_MEM_GPU_CACHED` (`NV_RM_PLACEMENT_GART_GPU_CACHED`, `NVOS32_ATTR2_GPU_CACHEABLE_YES` on
+discrete GPUs whose RM reports `SUPPORT_CACHED_SYSMEM`), while command pools, memory streams,
+events and query pools stay GPU-uncached; submissions carrying command buffers open with host
+L2 system/peer invalidation and `nvk_cmd_invalidate_deps()` emits `L2_SYSMEM_INVALIDATE` for
+`VK_PIPELINE_STAGE_2_HOST_BIT` barriers.
 `nvk-prevolta-modifier-memory-types.patch` (with the RM backend's `allocate_block_linear`):
 memory for a block-linear DRM-modifier image carries the image's kind on the physical allocation
 (NVOS32 FORMAT BLOCK_LINEAR, generic kind, no compression), as NVK does on nouveau

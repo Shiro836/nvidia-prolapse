@@ -4,10 +4,10 @@
 //! and the cleanup paths whose failures cannot be returned to Vulkan and
 //! publish the device's loss instead (`memory-cleanup`).
 use nvkmd_sys::{
-    NVKMD_MEM_CAN_MAP, NVKMD_MEM_COHERENT, NVKMD_MEM_GART, NVKMD_MEM_LOCAL, NVKMD_MEM_MAP_FIXED,
-    NVKMD_MEM_POOL_BLOCK, NVKMD_MEM_SHARED, NVKMD_MEM_VRAM, NVKMD_VA_ALLOC_FIXED, NVKMD_VA_REPLAY,
-    NVKMD_VA_SPARSE, VK_ERROR_DEVICE_LOST, VK_ERROR_FEATURE_NOT_PRESENT,
-    VK_ERROR_INITIALIZATION_FAILED, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+    NVKMD_MEM_CAN_MAP, NVKMD_MEM_COHERENT, NVKMD_MEM_GART, NVKMD_MEM_GPU_CACHED, NVKMD_MEM_LOCAL,
+    NVKMD_MEM_MAP_FIXED, NVKMD_MEM_POOL_BLOCK, NVKMD_MEM_SHARED, NVKMD_MEM_VRAM,
+    NVKMD_VA_ALLOC_FIXED, NVKMD_VA_REPLAY, NVKMD_VA_SPARSE, VK_ERROR_DEVICE_LOST,
+    VK_ERROR_FEATURE_NOT_PRESENT, VK_ERROR_INITIALIZATION_FAILED, VK_ERROR_INVALID_EXTERNAL_HANDLE,
     VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS, VK_ERROR_MEMORY_MAP_FAILED,
     VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_TOO_MANY_OBJECTS,
     VK_ERROR_UNKNOWN, VK_SUCCESS, VkResult,
@@ -131,12 +131,18 @@ pub(crate) fn api() {
 
 fn allocations(world: &World) {
     let log = Some(world.log());
-    let cases: [(&str, u64, u64, u32); 5] = [
+    let cases: [(&str, u64, u64, u32); 6] = [
         (
             "system memory",
             4 * KIB,
             4 * KIB,
             NVKMD_MEM_GART | NVKMD_MEM_CAN_MAP,
+        ),
+        (
+            "gpu-cached system memory",
+            4 * KIB,
+            4 * KIB,
+            NVKMD_MEM_GART | NVKMD_MEM_CAN_MAP | NVKMD_MEM_GPU_CACHED,
         ),
         (
             "mappable device memory",

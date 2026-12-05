@@ -709,7 +709,33 @@ impl Device {
         contiguous: bool,
         system: bool,
     ) -> Result<Rc<Memory>> {
-        self.allocate_placed(requested_size, alignment, contiguous, system, false, None)
+        self.allocate_placed(
+            requested_size,
+            alignment,
+            contiguous,
+            system,
+            SysmemCache::GpuUncached,
+            false,
+            None,
+        )
+    }
+    /// CPU-cached system memory that requests `NVOS32_ATTR2_GPU_CACHEABLE_YES`
+    /// on discrete GPUs reporting `SUPPORT_CACHED_SYSMEM` (`ctrl0080fb.h`),
+    /// and `GPU_CACHEABLE_NO` otherwise.
+    pub(crate) fn allocate_gart_cached(
+        self: &Rc<Self>,
+        requested_size: usize,
+        alignment: usize,
+    ) -> Result<Rc<Memory>> {
+        self.allocate_placed(
+            requested_size,
+            alignment,
+            false,
+            true,
+            SysmemCache::GpuCached,
+            false,
+            None,
+        )
     }
     /// Memory that holds one block-linear (DRM modifier) image, uncompressed,
     /// with the image's PTE kind recorded on the physical allocation: NVOS32
@@ -741,13 +767,22 @@ impl Device {
         requested_size: usize,
         alignment: usize,
         system: bool,
+        sysmem_cache: SysmemCache,
         kind: u32,
     ) -> Result<Rc<Memory>> {
         let generic = self.generic_kind()?;
         if kind != generic {
             return Err(MemoryError::BlockLinearKind { kind, generic }.into());
         }
-        self.allocate_placed(requested_size, alignment, false, system, false, Some(kind))
+        self.allocate_placed(
+            requested_size,
+            alignment,
+            false,
+            system,
+            sysmem_cache,
+            false,
+            Some(kind),
+        )
     }
     /// Device-local memory that is never CPU-mapped or exported. Matches the
     /// stock 615 request (attr 0x01002000 /
@@ -771,6 +806,7 @@ impl Device {
             alignment.max(BIG_PAGE),
             false,
             false,
+            SysmemCache::GpuUncached,
             true,
             None,
         )
@@ -896,6 +932,11 @@ impl Device {
             .get()
             .ok_or_else(|| Error::Contract("channel placement not queried".into()))
     }
+    /// Whether RM reports `SUPPORT_CACHED_SYSMEM` (`ctrl0080fb.h`) on a
+    /// discrete GPU (`!IS_ZERO_FB`, where L2 write mode is write-through).
+    pub(crate) fn supports_cached_sysmem(&self) -> Result<bool> {
+        Ok(self.channel_placement()?.cached_sysmem)
+    }
     pub(crate) fn allocate_gpfifo_ring(
         self: &Rc<Self>,
         requested_size: usize,
@@ -954,15 +995,46 @@ impl Device {
             pages: PhysicalPages::Small4K,
         }))
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal RM allocation helper shared by placement entrypoints"
+    )]
     fn allocate_placed(
         self: &Rc<Self>,
         requested_size: usize,
         alignment: usize,
         contiguous: bool,
         system: bool,
+        sysmem_cache: SysmemCache,
         compressible: bool,
         block_linear_kind: Option<u32>,
     ) -> Result<Rc<Memory>> {
+        Ok(self
+            .allocate_placed_granted(
+                requested_size,
+                alignment,
+                contiguous,
+                system,
+                sysmem_cache,
+                compressible,
+                block_linear_kind,
+            )?
+            .0)
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal RM allocation helper shared by placement entrypoints"
+    )]
+    fn allocate_placed_granted(
+        self: &Rc<Self>,
+        requested_size: usize,
+        alignment: usize,
+        contiguous: bool,
+        system: bool,
+        sysmem_cache: SysmemCache,
+        compressible: bool,
+        block_linear_kind: Option<u32>,
+    ) -> Result<(Rc<Memory>, u32)> {
         if alignment < 4096 || !alignment.is_power_of_two() {
             return Err(MemoryError::Invalid {
                 operation: "allocate memory",
@@ -981,6 +1053,11 @@ impl Device {
             .map_err(|e| Error::Io("round RM allocation to CPU pages", e))?;
         let alignment = alignment.max(self.client.cpu_page_size);
         let generic_kind = self.generic_kind()?;
+        let cached_sysmem_supported = if system && sysmem_cache == SysmemCache::GpuCached {
+            self.supports_cached_sysmem()?
+        } else {
+            false
+        };
         let (attr, attr2, format) = if compressible {
             (
                 compressible_attr(size),
@@ -993,7 +1070,7 @@ impl Device {
                     | if system { (1 << 25) | (1 << 29) } else { 0 }
                     // FORMAT BLOCK_LINEAR (17:16 = 2); COMPR stays NONE.
                     | if block_linear_kind.is_some() { 2 << 16 } else { 0 },
-                ((if system { 2 } else { 1 }) << 2) | 1, // SYS: GPU uncached; VRAM: GPU cached. ZBC_PREFER_NO_ZBC.
+                non_compressible_attr2(system, sysmem_cache, cached_sysmem_supported),
                 block_linear_kind.unwrap_or(generic_kind),
             )
         };
@@ -1046,24 +1123,57 @@ impl Device {
                 compression_granted(parameters.attr)
             );
         }
-        Ok(Rc::new(Memory {
-            device: Rc::clone(self),
-            handle,
-            parent: self.handle,
-            size,
-            owned: true,
-            charge_bar: !system,
-            _mapping_owner: None,
-            nvos33_flags: 0,
-            compressed: compressible && compression_granted(parameters.attr),
-            pages: if compressible {
-                PhysicalPages::Big64K
-            } else {
-                PhysicalPages::Small4K
-            },
-        }))
+        Ok((
+            Rc::new(Memory {
+                device: Rc::clone(self),
+                handle,
+                parent: self.handle,
+                size,
+                owned: true,
+                charge_bar: !system,
+                _mapping_owner: None,
+                nvos33_flags: 0,
+                compressed: compressible && compression_granted(parameters.attr),
+                pages: if compressible {
+                    PhysicalPages::Big64K
+                } else {
+                    PhysicalPages::Small4K
+                },
+            }),
+            parameters.attr2,
+        ))
     }
 }
+/// Whether a system-memory allocation asks RM for GPU L2 caching
+/// (`NVOS32_ATTR2_GPU_CACHEABLE_*`, public `nvos.h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SysmemCache {
+    /// Command streams, rings, completion and synchronization pages.
+    GpuUncached,
+    /// Host-visible data (descriptor pools, Vulkan sysmem buffers).
+    GpuCached,
+}
+
+/// `NVOS32` `attr2` for a non-compressible allocation: `ZBC_PREFER_NO_ZBC`
+/// (`1:0 = 1`) plus `GPU_CACHEABLE_YES` (`3:2 = 1`) for VRAM or GPU-cached
+/// system memory on a discrete GPU supporting cached sysmem, and
+/// `GPU_CACHEABLE_NO` (`3:2 = 2`) for other system memory (`nvos.h`).
+const fn non_compressible_attr2(
+    system: bool,
+    sysmem_cache: SysmemCache,
+    cached_sysmem_supported: bool,
+) -> u32 {
+    let gpu_cacheable = if system {
+        match sysmem_cache {
+            SysmemCache::GpuCached if cached_sysmem_supported => 1,
+            SysmemCache::GpuCached | SysmemCache::GpuUncached => 2,
+        }
+    } else {
+        1
+    };
+    (gpu_cacheable << 2) | 1
+}
+
 /// RM big page size used for compressible memory and big-page mappings.
 pub(crate) const BIG_PAGE: usize = 1 << 16;
 /// Page size of a physical allocation.
@@ -1137,6 +1247,9 @@ pub(crate) mod channel_buffer {
     pub(crate) struct Placement {
         pub(crate) ring: Request,
         pub(crate) userd: Userd,
+        /// `NV0080_CTRL_FB_CAPS_SUPPORT_CACHED_SYSMEM` on a discrete GPU
+        /// (`!zero_fb`, where L2 write mode is write-through).
+        pub(crate) cached_sysmem: bool,
     }
     /// The RM values the decision reads.
     #[derive(Clone, Copy, Debug)]
@@ -1213,6 +1326,7 @@ pub(crate) mod channel_buffer {
                 },
             attr2: GPU_UNCACHED,
         };
+        let cached_sysmem = (inputs.fb_caps0 & SUPPORT_CACHED_SYSMEM != 0) && !inputs.zero_fb;
         let userd = if inputs.zero_fb {
             Userd::System(ring)
         } else {
@@ -1226,7 +1340,11 @@ pub(crate) mod channel_buffer {
                 },
             })
         };
-        Ok(Placement { ring, userd })
+        Ok(Placement {
+            ring,
+            userd,
+            cached_sysmem,
+        })
     }
 
     #[cfg(test)]
@@ -1266,6 +1384,7 @@ pub(crate) mod channel_buffer {
                     attr2: 0x4
                 })
             );
+            assert!(p.cached_sysmem);
         }
         #[test]
         fn userd_is_gpu_uncached_without_cached_sysmem() {
@@ -1284,6 +1403,7 @@ pub(crate) mod channel_buffer {
                     attr2: 0x8
                 })
             );
+            assert!(!p.cached_sysmem);
         }
         #[test]
         fn refused_write_combine_probe_makes_the_ring_write_back() {
@@ -1332,6 +1452,7 @@ pub(crate) mod channel_buffer {
                 &[true],
             );
             assert_eq!(p.userd, Userd::System(p.ring));
+            assert!(!p.cached_sysmem);
             let (p, _) = run(
                 Inputs {
                     zero_fb: true,
@@ -2629,17 +2750,21 @@ mod budget_tests {
             .expect("no NVIDIA card");
         let device = client.device(card).unwrap();
         let kind = device.generic_kind().unwrap();
-        for system in [false, true] {
+        for (system, cache) in [
+            (false, SysmemCache::GpuUncached),
+            (true, SysmemCache::GpuUncached),
+            (true, SysmemCache::GpuCached),
+        ] {
             // allocate_block_linear refuses anything RM does not grant exactly
             // (kind, FORMAT BLOCK_LINEAR, COMPR NONE).
             let memory = device
-                .allocate_block_linear(0x5a_0000, 1 << 16, system, kind)
+                .allocate_block_linear(0x5a_0000, 1 << 16, system, cache, kind)
                 .unwrap();
             assert_eq!(memory.size, 0x5a_0000);
         }
         let other = if kind == 0x06 { 0xfe } else { 0x06 };
         assert!(matches!(
-            device.allocate_block_linear(1 << 16, 1 << 16, false, other),
+            device.allocate_block_linear(1 << 16, 1 << 16, false, SysmemCache::GpuUncached, other),
             Err(Error::Contract(_))
         ));
     }
@@ -2948,6 +3073,76 @@ mod pool_block_tests {
             gpu.address().get() % u64_from_usize(POOL_BLOCK_SIZE),
             0,
             "mapped at a 2 MiB VA"
+        );
+    }
+}
+
+#[cfg(test)]
+mod sysmem_cache_tests {
+    use super::*;
+
+    #[test]
+    fn non_compressible_attr2_separates_command_and_data_sysmem() {
+        // VRAM: GPU_CACHEABLE YES | ZBC_PREFER_NO_ZBC regardless of sysmem settings.
+        for cache in [SysmemCache::GpuUncached, SysmemCache::GpuCached] {
+            for supported in [false, true] {
+                assert_eq!(non_compressible_attr2(false, cache, supported), 0x5);
+            }
+        }
+        // Command/sync sysmem: always GPU_CACHEABLE NO | ZBC_PREFER_NO_ZBC.
+        for supported in [false, true] {
+            assert_eq!(
+                non_compressible_attr2(true, SysmemCache::GpuUncached, supported),
+                0x9
+            );
+        }
+        // Data sysmem: GPU_CACHEABLE YES when RM supports cached sysmem on a discrete GPU.
+        assert_eq!(
+            non_compressible_attr2(true, SysmemCache::GpuCached, true),
+            0x5
+        );
+        assert_eq!(
+            non_compressible_attr2(true, SysmemCache::GpuCached, false),
+            0x9
+        );
+    }
+
+    #[test]
+    #[ignore = "local NVIDIA GPU: RM grants GPU_CACHEABLE_YES for cached data sysmem and GPU_CACHEABLE_NO for command sysmem"]
+    fn rm_grants_gpu_cacheable_by_sysmem_class() {
+        let client = Client::open().unwrap();
+        let card = client
+            .cards()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.pci.vendor == 0x10de)
+            .expect("no NVIDIA card");
+        let device = client.device(card).unwrap();
+        let supported = device.supports_cached_sysmem().unwrap();
+        let (_cmd, cmd_attr2) = device
+            .allocate_placed_granted(
+                4096,
+                4096,
+                false,
+                true,
+                SysmemCache::GpuUncached,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            (cmd_attr2 >> 2) & 3,
+            2,
+            "command sysmem must stay GPU_CACHEABLE_NO: {cmd_attr2:#x}"
+        );
+        let (_data, data_attr2) = device
+            .allocate_placed_granted(4096, 4096, false, true, SysmemCache::GpuCached, false, None)
+            .unwrap();
+        let want = if supported { 1 } else { 2 };
+        assert_eq!(
+            (data_attr2 >> 2) & 3,
+            want,
+            "data sysmem GPU_CACHEABLE mismatch (supported={supported}): {data_attr2:#x}"
         );
     }
 }

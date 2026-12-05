@@ -25,6 +25,8 @@ impl MemFlags {
     pub const COHERENT: Self = Self(1 << 5);
     /// `NVKMD_MEM_POOL_BLOCK`: one GPU-internal pool block.
     pub const POOL_BLOCK: Self = Self(1 << 6);
+    /// `NVKMD_MEM_GPU_CACHED`: GPU-cached system memory for host-visible data.
+    pub const GPU_CACHED: Self = Self(1 << 7);
 
     /// The flags NVK passed.
     pub const fn from_bits(bits: u32) -> Self {
@@ -93,12 +95,14 @@ impl GenericKind {
 pub enum Placement {
     /// Device memory.
     Vram,
-    /// System memory.
+    /// System memory, GPU-uncached.
     Gart,
     /// Device memory, never CPU-mapped or exported, with compression asked of RM.
     VramCompressible,
     /// One 2 MiB GPU-internal pool block.
     VramPoolBlock,
+    /// System memory, GPU-cached when RM supports cached sysmem on a discrete GPU.
+    GartGpuCached,
 }
 
 /// What the RM is asked for.
@@ -160,7 +164,11 @@ pub fn place(
 ) -> Result<Placed, MemError> {
     let mut placed = Placed {
         placement: if flags.intersects(MemFlags::GART) {
-            Placement::Gart
+            if flags.intersects(MemFlags::GPU_CACHED) {
+                Placement::GartGpuCached
+            } else {
+                Placement::Gart
+            }
         } else {
             Placement::Vram
         },
@@ -173,7 +181,8 @@ pub fn place(
             || flags.intersects(
                 MemFlags::GART
                     .union(MemFlags::CAN_MAP)
-                    .union(MemFlags::SHARED),
+                    .union(MemFlags::SHARED)
+                    .union(MemFlags::GPU_CACHED),
             )
         {
             return Err(MemError::PoolBlock { size, kind, flags });
@@ -301,11 +310,19 @@ mod tests {
 
     #[test]
     fn system_memory_keeps_the_request() {
-        // GART is neither rounded nor compressible.
+        // GART is neither rounded nor compressible; GPU_CACHED selects GartGpuCached.
         assert_eq!(
             place_turing(4 * KIB, 4 * KIB, MemFlags::GART),
             Ok(Placed {
                 placement: Placement::Gart,
+                size: bytes(4 * KIB),
+                alignment: bytes(4 * KIB)
+            })
+        );
+        assert_eq!(
+            place_turing(4 * KIB, 4 * KIB, MemFlags::GART.union(MemFlags::GPU_CACHED)),
+            Ok(Placed {
+                placement: Placement::GartGpuCached,
                 size: bytes(4 * KIB),
                 alignment: bytes(4 * KIB)
             })
@@ -349,7 +366,12 @@ mod tests {
                 alignment: bytes(2 * MIB)
             })
         );
-        for flags in [MemFlags::GART, MemFlags::CAN_MAP, MemFlags::SHARED] {
+        for flags in [
+            MemFlags::GART,
+            MemFlags::CAN_MAP,
+            MemFlags::SHARED,
+            MemFlags::GPU_CACHED,
+        ] {
             let flags = MemFlags::POOL_BLOCK.union(flags);
             assert!(
                 matches!(

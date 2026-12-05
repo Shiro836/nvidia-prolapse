@@ -280,6 +280,11 @@ NVK_PATCHES = (
     # sets) written by the GPU with inline-to-memory into video memory the
     # CPU never maps; CPU uploads in system memory.
     "nvk-gpu-written-command-memory.patch",
+    # Host-visible system-memory data (descriptor pools, indirect execution
+    # sets, Vulkan sysmem allocations) cached in the GPU L2 on discrete GPUs
+    # supporting cached sysmem, paired with submission-start and HOST_BIT L2
+    # invalidation; command streams, events and queries stay GPU-uncached.
+    "nvk-gpu-cached-gart.patch",
 )
 
 NVK_PATCH_LIST = [HERE / name for name in NVK_PATCHES]
