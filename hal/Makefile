@@ -25,6 +25,7 @@ NDK_VKINC  := $(TC)/sysroot/usr/include/vulkan
 GEN_HDRS := --header-dir $(HOST_VKINC) --header-dir $(NDK_VKINC)
 
 RUST_TARGET_DIR := out/rust-target
+HAL_TEST_TARGET_DIR := out/rust-tests-target
 RUST_SRCS := Cargo.toml build.rs vulkan.nvidia.ver src/etc2_decoder.comp tools/astc-luts-gen.cpp \
              $(wildcard src/*.rs) \
              ../hal-logic/Cargo.toml $(wildcard ../hal-logic/src/*.rs) \
@@ -32,33 +33,28 @@ RUST_SRCS := Cargo.toml build.rs vulkan.nvidia.ver src/etc2_decoder.comp tools/a
 
 # ---- Mesa (ASTC/ETC2 decoder inputs and CPU test references) ----
 MESA     ?= ../build/mesa-git
-MESA_SHA := 0b97dcdd9424fce130054e1972a610b765644003
-MESA_TAG := mesa-25.2.0
-MESA_URL := https://gitlab.freedesktop.org/mesa/mesa.git
 GLSLANG  ?= glslangValidator
 SPIRV_VAL ?= spirv-val
-ETC2_REF_DEPS := $(wildcard test/etc2-ref/*.h test/etc2-ref/util/*.h) out/gen/mesa/src/mesa/main/texcompress_etc.c \
-                 out/gen/mesa/src/util/format/texcompress_etc_tmp.h
 
-# Extract pinned Mesa files directly from the git object store.
-out/gen/mesa/%: | out/gen
-	@mkdir -p $(dir $@)
-	@git -C $(MESA) cat-file -e $(MESA_SHA):$* 2>/dev/null || { echo "Mesa $(MESA_TAG) ($(MESA_SHA)) is not in $(MESA)." \
-	    "Remedy: git clone --filter=blob:none --no-checkout $(MESA_URL) $(MESA) && git -C $(MESA) fetch origin" \
-	    "$(MESA_TAG) (or set MESA=<a clone that has $(MESA_SHA)>)" >&2; exit 1; }
-	git -C $(MESA) show $(MESA_SHA):$* > $@.tmp && mv $@.tmp $@
+HAL_TEST_SRCS := tests-rs/Cargo.toml tests-rs/build.rs \
+                 $(wildcard tests-rs/src/*.rs tests-rs/src/bin/*.rs) \
+                 test/astc-ref.cpp $(wildcard test/astc-ref/*.h test/astc-ref/util/*.h) \
+                 test/etc2-ref.c $(wildcard test/etc2-ref/*.h test/etc2-ref/util/*.h) \
+                 test/astc-sample.comp test/etc2-sample.comp test/ahb-yuv.comp \
+                 ../tests/vulkan/Cargo.toml $(wildcard ../tests/vulkan/src/*.rs) \
+                 ../tests/vulkan/vk-test-sys/Cargo.toml $(wildcard ../tests/vulkan/vk-test-sys/src/*.rs)
 
-HERE       := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
-PREFIX_MAP := -ffile-prefix-map=$(HERE)=hal
+HOST_TEST_BINS := anb-roundtrip ahb-roundtrip ahb-yuv astc-roundtrip etc2-roundtrip \
+                  ext-duplicates loader-pd syncfd-probe vk-first-wait
+HOST32_TEST_BINS := anb-roundtrip ahb-roundtrip astc-roundtrip etc2-roundtrip \
+                    ext-duplicates loader-pd
 
 .PHONY: all host android android32 host32 check coverage test test32 driver-check syncfd-check hal-fence-check clean
 all: host android android32 check
-host: out/host/vulkan.nvidia.so out/host/anb-roundtrip out/host/ahb-roundtrip out/host/ext-duplicates \
-      out/host/ext-duplicates-asan out/host/loader-pd out/host/astc-roundtrip out/host/etc2-roundtrip out/host/ahb-yuv
+host: out/host/vulkan.nvidia.so $(addprefix out/host/,$(HOST_TEST_BINS)) out/host/ext-duplicates-asan
 android: out/android/vulkan.nvidia.so out/android/ext-duplicates
 android32: out/android32/vulkan.nvidia.so out/android32/ext-duplicates
-host32: out/host32/vulkan.nvidia.so out/host32/anb-roundtrip out/host32/ahb-roundtrip out/host32/ext-duplicates \
-        out/host32/ext-duplicates-asan out/host32/loader-pd out/host32/astc-roundtrip out/host32/etc2-roundtrip
+host32: out/host32/vulkan.nvidia.so $(addprefix out/host32/,$(HOST32_TEST_BINS)) out/host32/ext-duplicates-asan
 
 out/host out/android out/android32 out/host32 out/gen:
 	mkdir -p $@
@@ -95,86 +91,44 @@ out/host32/vulkan.nvidia.so: $(RUST_SRCS) Makefile | out/host32
 	    --target i686-unknown-linux-gnu --target-dir $(RUST_TARGET_DIR)
 	cp -f $(RUST_TARGET_DIR)/i686-unknown-linux-gnu/release/libvulkan_nvidia.so $@
 
-TEST_CFLAGS := -std=c11 -D_GNU_SOURCE -DVK_NO_PROTOTYPES -DVK_USE_PLATFORM_ANDROID_KHR -O1 -g $(PREFIX_MAP) -Wall -Wextra -Werror \
-               -Isrc -Iinclude/host -Iinclude/android -Iinclude/minigbm
+# Host Rust test harnesses (-rdynamic exports nvhal_test_ahb_fns for dlsym(RTLD_DEFAULT)).
+out/host/.hal-tests.stamp: $(HAL_TEST_SRCS) Makefile | out/host
+	MESA="$(abspath $(MESA))" GLSLANG="$(GLSLANG)" SPIRV_VAL="$(SPIRV_VAL)" \
+	    RUSTFLAGS="-C link-arg=-rdynamic" \
+	    $(CARGO) build --offline --locked --release -p hal-tests --manifest-path ../Cargo.toml \
+	    --target-dir $(HAL_TEST_TARGET_DIR)
+	for b in $(HOST_TEST_BINS); do cp -f $(HAL_TEST_TARGET_DIR)/release/$$b out/host/$$b; done
+	cp -f out/host/ext-duplicates out/host/ext-duplicates-asan
+	touch $@
 
-out/android32/ext-duplicates: test/ext-duplicates.c $(wildcard include/android/*/*.h) | out/android32
-	$(NDK_CC32) $(TEST_CFLAGS) -o $@ test/ext-duplicates.c -ldl
+$(addprefix out/host/,$(HOST_TEST_BINS)) out/host/ext-duplicates-asan: out/host/.hal-tests.stamp
 
-out/host32/anb-roundtrip: test/anb-roundtrip.c include/minigbm/cros_gralloc_handle.h $(wildcard include/android/*/*.h) | out/host32
-	$(HOSTCC) -m32 $(TEST_CFLAGS) -o $@ test/anb-roundtrip.c -ldl
-out/host32/loader-pd: test/loader-pd.c $(wildcard include/android/*/*.h) | out/host32
-	$(HOSTCC) -m32 $(TEST_CFLAGS) -o $@ test/loader-pd.c -ldl
-out/host32/ahb-roundtrip: test/ahb-roundtrip.c src/nvhal_ahb.h include/host/android/hardware_buffer.h \
-                          include/minigbm/cros_gralloc_handle.h | out/host32
-	$(HOSTCC) -m32 $(TEST_CFLAGS) -rdynamic -o $@ test/ahb-roundtrip.c -ldl
-out/host32/ext-duplicates: test/ext-duplicates.c $(wildcard include/android/*/*.h) | out/host32
-	$(HOSTCC) -m32 $(TEST_CFLAGS) -o $@ test/ext-duplicates.c -ldl
-out/host32/ext-duplicates-asan: test/ext-duplicates.c $(wildcard include/android/*/*.h) | out/host32
-	$(HOSTCC) -m32 $(TEST_CFLAGS) -fsanitize=address -fno-omit-frame-pointer -o $@ test/ext-duplicates.c -ldl
-out/host32/astc-ref.o: test/astc-ref.cpp $(wildcard test/astc-ref/*.h test/astc-ref/util/*.h) \
-                       out/gen/mesa/src/mesa/main/texcompress_astc.cpp | out/host32
-	$(HOSTCXX) -m32 -std=c++17 -O1 -g $(PREFIX_MAP) -Itest/astc-ref -Iout/gen/mesa/src/mesa/main -c -o $@ test/astc-ref.cpp
-out/host32/astc-roundtrip: test/astc-roundtrip.c out/host32/astc-ref.o out/gen/astc_sample_spv.h \
-                           $(wildcard include/android/*/*.h) | out/host32
-	$(HOSTCC) -m32 $(TEST_CFLAGS) -Iout/gen -o $@ test/astc-roundtrip.c out/host32/astc-ref.o -ldl -lstdc++
-out/host32/etc2-ref.o: test/etc2-ref.c $(ETC2_REF_DEPS) | out/host32
-	$(HOSTCC) -m32 $(ETC2_REF_CFLAGS) -c -o $@ test/etc2-ref.c
-out/host32/etc2-roundtrip: test/etc2-roundtrip.c out/host32/etc2-ref.o out/gen/etc2_sample_spv.h \
-                           $(wildcard include/android/*/*.h) | out/host32
-	$(HOSTCC) -m32 $(TEST_CFLAGS) -Iout/gen -o $@ test/etc2-roundtrip.c out/host32/etc2-ref.o -ldl
+out/host32/.hal-tests.stamp: $(HAL_TEST_SRCS) Makefile | out/host32
+	MESA="$(abspath $(MESA))" GLSLANG="$(GLSLANG)" SPIRV_VAL="$(SPIRV_VAL)" \
+	    CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER="$(HOSTCC)" \
+	    RUSTFLAGS="-C link-arg=-m32 -C link-arg=-rdynamic" \
+	    $(CARGO) build --offline --locked --release -p hal-tests --manifest-path ../Cargo.toml \
+	    --target i686-unknown-linux-gnu --target-dir $(HAL_TEST_TARGET_DIR) \
+	    $(addprefix --bin ,$(HOST32_TEST_BINS))
+	for b in $(HOST32_TEST_BINS); do cp -f $(HAL_TEST_TARGET_DIR)/i686-unknown-linux-gnu/release/$$b out/host32/$$b; done
+	cp -f out/host32/ext-duplicates out/host32/ext-duplicates-asan
+	touch $@
 
-out/host/anb-roundtrip: test/anb-roundtrip.c include/minigbm/cros_gralloc_handle.h $(wildcard include/android/*/*.h) | out/host
-	$(HOSTCC) $(TEST_CFLAGS) -o $@ test/anb-roundtrip.c -ldl
+$(addprefix out/host32/,$(HOST32_TEST_BINS)) out/host32/ext-duplicates-asan: out/host32/.hal-tests.stamp
 
-out/host/loader-pd: test/loader-pd.c $(wildcard include/android/*/*.h) | out/host
-	$(HOSTCC) $(TEST_CFLAGS) -o $@ test/loader-pd.c -ldl
+out/android/ext-duplicates: $(HAL_TEST_SRCS) Makefile | out/android
+	MESA="$(abspath $(MESA))" NDK="$(NDK)" GLSLANG="$(GLSLANG)" SPIRV_VAL="$(SPIRV_VAL)" \
+	    CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$(NDK_CC)" \
+	    $(CARGO) build --offline --locked --release -p hal-tests --bin ext-duplicates \
+	    --manifest-path ../Cargo.toml --target x86_64-linux-android --target-dir $(HAL_TEST_TARGET_DIR)
+	cp -f $(HAL_TEST_TARGET_DIR)/x86_64-linux-android/release/ext-duplicates $@
 
-out/host/syncfd-probe: test/syncfd-probe.c | out/host
-	$(HOSTCC) $(TEST_CFLAGS) -o $@ test/syncfd-probe.c -ldl
-out/host/vk-first-wait: test/vk-first-wait.c $(wildcard include/android/*/*.h) | out/host
-	$(HOSTCC) $(TEST_CFLAGS) -o $@ test/vk-first-wait.c -ldl -lpthread
-
-# ASTC emulation pixel test reference (Mesa CPU decoder + test sampling shader).
-out/gen/astc_sample_spv.h: test/astc-sample.comp | out/gen
-	$(GLSLANG) -V -S comp -x -o $@ $<
-out/host/astc-ref.o: test/astc-ref.cpp $(wildcard test/astc-ref/*.h test/astc-ref/util/*.h) \
-                     out/gen/mesa/src/mesa/main/texcompress_astc.cpp | out/host
-	$(HOSTCXX) -std=c++17 -O1 -g $(PREFIX_MAP) -Itest/astc-ref -Iout/gen/mesa/src/mesa/main -c -o $@ test/astc-ref.cpp
-out/host/astc-roundtrip: test/astc-roundtrip.c out/host/astc-ref.o out/gen/astc_sample_spv.h \
-                         $(wildcard include/android/*/*.h) | out/host
-	$(HOSTCC) $(TEST_CFLAGS) -Iout/gen -o $@ test/astc-roundtrip.c out/host/astc-ref.o -ldl -lstdc++
-
-# ETC2/EAC emulation pixel test reference (Mesa CPU decoder + test sampling shader).
-ETC2_REF_CFLAGS := -std=c11 -O1 -g $(PREFIX_MAP) -Wall -Wextra -Werror -Itest/etc2-ref -Iout/gen/mesa/src \
-                   -Iout/gen/mesa/src/mesa/main
-out/gen/etc2_sample_spv.h: test/etc2-sample.comp | out/gen
-	$(GLSLANG) -V -S comp -x -o $@ $<
-out/host/etc2-ref.o: test/etc2-ref.c $(ETC2_REF_DEPS) | out/host
-	$(HOSTCC) $(ETC2_REF_CFLAGS) -c -o $@ test/etc2-ref.c
-out/host/etc2-roundtrip: test/etc2-roundtrip.c out/host/etc2-ref.o out/gen/etc2_sample_spv.h \
-                         $(wildcard include/android/*/*.h) | out/host
-	$(HOSTCC) $(TEST_CFLAGS) -Iout/gen -o $@ test/etc2-roundtrip.c out/host/etc2-ref.o -ldl
-
-# -rdynamic: the HAL finds the fake AHardwareBuffer table (nvhal_test_ahb_fns) with dlsym(RTLD_DEFAULT).
-out/host/ahb-roundtrip: test/ahb-roundtrip.c src/nvhal_ahb.h include/host/android/hardware_buffer.h \
-                        include/minigbm/cros_gralloc_handle.h | out/host
-	$(HOSTCC) $(TEST_CFLAGS) -rdynamic -o $@ test/ahb-roundtrip.c -ldl
-
-out/gen/ahb_yuv_spv.h: test/ahb-yuv.comp | out/gen
-	$(GLSLANG) -V --target-env vulkan1.1 -o out/gen/ahb-yuv.spv $<
-	$(SPIRV_VAL) --target-env vulkan1.1 out/gen/ahb-yuv.spv
-	$(GLSLANG) -V --target-env vulkan1.1 --vn ahb_yuv_spv -o $@ $<
-out/host/ahb-yuv: test/ahb-yuv.c out/gen/ahb_yuv_spv.h src/nvhal_ahb.h include/host/android/hardware_buffer.h \
-                  include/minigbm/cros_gralloc_handle.h | out/host
-	$(HOSTCC) $(TEST_CFLAGS) -Iout/gen -rdynamic -o $@ test/ahb-yuv.c -ldl -lm
-
-out/host/ext-duplicates: test/ext-duplicates.c $(wildcard include/android/*/*.h) | out/host
-	$(HOSTCC) $(TEST_CFLAGS) -o $@ test/ext-duplicates.c -ldl
-out/host/ext-duplicates-asan: test/ext-duplicates.c $(wildcard include/android/*/*.h) | out/host
-	$(HOSTCC) $(TEST_CFLAGS) -fsanitize=address -fno-omit-frame-pointer -o $@ test/ext-duplicates.c -ldl
-out/android/ext-duplicates: test/ext-duplicates.c $(wildcard include/android/*/*.h) | out/android
-	$(NDK_CC) $(TEST_CFLAGS) -o $@ test/ext-duplicates.c -ldl
+out/android32/ext-duplicates: $(HAL_TEST_SRCS) Makefile | out/android32
+	MESA="$(abspath $(MESA))" NDK="$(NDK)" GLSLANG="$(GLSLANG)" SPIRV_VAL="$(SPIRV_VAL)" \
+	    CARGO_TARGET_I686_LINUX_ANDROID_LINKER="$(NDK_CC32)" \
+	    $(CARGO) build --offline --locked --release -p hal-tests --bin ext-duplicates \
+	    --manifest-path ../Cargo.toml --target i686-linux-android --target-dir $(HAL_TEST_TARGET_DIR)
+	cp -f $(HAL_TEST_TARGET_DIR)/i686-linux-android/release/ext-duplicates $@
 
 check: out/android/vulkan.nvidia.so out/android32/vulkan.nvidia.so out/host/vulkan.nvidia.so tools/check-exports.py
 	$(PYTHON) tools/check-exports.py --readelf $(READELF) --allow-needed liblog.so,libdl.so,libc.so \

@@ -1,0 +1,64 @@
+[package]
+name = "hal-tests"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc = "=0.2.191"
+nv-rm-core = { path = "../../rm-core" }
+vk-probes = { path = "../../tests/vulkan" }
+vk-test-sys = { path = "../../tests/vulkan/vk-test-sys" }
+
+[build-dependencies]
+cc = "=1.10.0"
+
+[[bin]]
+name = "anb-roundtrip"
+path = "src/bin/anb-roundtrip.rs"
+test = false
+
+[[bin]]
+name = "ahb-roundtrip"
+path = "src/bin/ahb-roundtrip.rs"
+test = false
+
+[[bin]]
+name = "ahb-yuv"
+path = "src/bin/ahb-yuv.rs"
+test = false
+
+[[bin]]
+name = "astc-roundtrip"
+path = "src/bin/astc-roundtrip.rs"
+test = false
+
+[[bin]]
+name = "etc2-roundtrip"
+path = "src/bin/etc2-roundtrip.rs"
+test = false
+
+[[bin]]
+name = "ext-duplicates"
+path = "src/bin/ext-duplicates.rs"
+test = false
+
+[[bin]]
+name = "loader-pd"
+path = "src/bin/loader-pd.rs"
+test = false
+
+[[bin]]
+name = "syncfd-probe"
+path = "src/bin/syncfd-probe.rs"
+test = false
+
+[[bin]]
+name = "vk-first-wait"
+path = "src/bin/vk-first-wait.rs"
+test = false

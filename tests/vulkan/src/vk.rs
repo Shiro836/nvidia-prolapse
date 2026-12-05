@@ -480,6 +480,15 @@ pub fn unwrap_pfn<T: Copy>(pfn: Option<T>, name: &str) -> Result<T, String> {
     pfn.ok_or_else(|| format!("missing {name}"))
 }
 
+/// Convert a `PFN_vkVoidFunction` into a raw code address for `dladdr` diagnostics.
+pub fn vk_fn_addr(raw: PFN_vkVoidFunction) -> *const c_void {
+    #[expect(
+        clippy::as_conversions,
+        reason = "dladdr takes a raw void pointer to identify the defining shared object"
+    )]
+    raw.map_or(ptr::null(), |f| f as *const c_void)
+}
+
 /// Re-export `c_void` for callers checking `dladdr` addresses.
 pub type VoidPtr = *const c_void;
 
