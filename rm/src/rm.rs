@@ -942,7 +942,13 @@ impl Device {
         requested_size: usize,
     ) -> Result<Rc<Memory>> {
         let placement = self.channel_placement()?;
-        self.allocate_channel_buffer(requested_size, ClassId::new(0x3e), placement.ring, 0, false)
+        self.allocate_channel_buffer(
+            requested_size,
+            ClassId::new(0x3e),
+            placement.ring,
+            NVOS33_FLAGS_MAPPING_DIRECT,
+            false,
+        )
     }
     /// The USERD of a channel with a usermode doorbell ([`channel_buffer`]):
     /// video memory at RM's default page size and physicality, CPU-mapped
@@ -951,12 +957,20 @@ impl Device {
     /// system memory mapped like the ring.
     pub(crate) fn allocate_userd(self: &Rc<Self>) -> Result<Rc<Memory>> {
         match self.channel_placement()?.userd {
-            channel_buffer::Userd::Video(request) => {
-                self.allocate_channel_buffer(4096, ClassId::new(0x40), request, 0x8000, true)
-            }
-            channel_buffer::Userd::System(request) => {
-                self.allocate_channel_buffer(4096, ClassId::new(0x3e), request, 0, false)
-            }
+            channel_buffer::Userd::Video(request) => self.allocate_channel_buffer(
+                4096,
+                ClassId::new(0x40),
+                request,
+                NVOS33_FLAGS_MAPPING_DIRECT,
+                true,
+            ),
+            channel_buffer::Userd::System(request) => self.allocate_channel_buffer(
+                4096,
+                ClassId::new(0x3e),
+                request,
+                NVOS33_FLAGS_MAPPING_DIRECT,
+                false,
+            ),
         }
     }
     fn allocate_channel_buffer(
@@ -1132,7 +1146,7 @@ impl Device {
                 owned: true,
                 charge_bar: !system,
                 _mapping_owner: None,
-                nvos33_flags: 0,
+                nvos33_flags: cpu_map_flags(system),
                 compressed: compressible && compression_granted(parameters.attr),
                 pages: if compressible {
                     PhysicalPages::Big64K
@@ -1172,6 +1186,23 @@ const fn non_compressible_attr2(
         1
     };
     (gpu_cacheable << 2) | 1
+}
+
+/// `NVOS33_FLAGS_MAPPING` bits `16:15 = 1` (`NVOS33_FLAGS_MAPPING_DIRECT`, `nvos.h`).
+const NVOS33_FLAGS_MAPPING_DIRECT: u32 = 1 << 15;
+
+/// `NVOS33` flags for CPU mapping an allocation.
+///
+/// Pre-Ampere RM (`kern_bus_gm107.c` `kbusIsDirectMappingAllowed_GM107` /
+/// `kbusGetEffectiveAddressSpace_GM107`) rejects default (`0`) CPU mapping of
+/// GPU-cached system memory with `NV_ERR_NOT_SUPPORTED` (`0x56`) unless
+/// `NVOS33_FLAGS_MAPPING_DIRECT` is set.
+const fn cpu_map_flags(system: bool) -> u32 {
+    if system {
+        NVOS33_FLAGS_MAPPING_DIRECT
+    } else {
+        0
+    }
 }
 
 /// RM big page size used for compressible memory and big-page mappings.
@@ -1606,7 +1637,7 @@ impl Memory {
             owned: true,
             charge_bar: !system,
             _mapping_owner: None,
-            nvos33_flags: 0,
+            nvos33_flags: cpu_map_flags(system),
             compressed: false,
             pages: PhysicalPages::Small4K,
         })
@@ -3110,6 +3141,12 @@ mod sysmem_cache_tests {
     }
 
     #[test]
+    fn sysmem_cpu_map_requests_direct_mapping() {
+        assert_eq!(cpu_map_flags(true), 0x8000);
+        assert_eq!(cpu_map_flags(false), 0);
+    }
+
+    #[test]
     #[ignore = "local NVIDIA GPU: RM grants GPU_CACHEABLE_YES for cached data sysmem and GPU_CACHEABLE_NO for command sysmem"]
     fn rm_grants_gpu_cacheable_by_sysmem_class() {
         let client = Client::open().unwrap();
@@ -3121,7 +3158,7 @@ mod sysmem_cache_tests {
             .expect("no NVIDIA card");
         let device = client.device(card).unwrap();
         let supported = device.supports_cached_sysmem().unwrap();
-        let (_cmd, cmd_attr2) = device
+        let (cmd, cmd_attr2) = device
             .allocate_placed_granted(
                 4096,
                 4096,
@@ -3137,7 +3174,8 @@ mod sysmem_cache_tests {
             2,
             "command sysmem must stay GPU_CACHEABLE_NO: {cmd_attr2:#x}"
         );
-        let (_data, data_attr2) = device
+        let _cmd_map = cmd.map().unwrap();
+        let (data, data_attr2) = device
             .allocate_placed_granted(4096, 4096, false, true, SysmemCache::GpuCached, false, None)
             .unwrap();
         let want = if supported { 1 } else { 2 };
@@ -3146,5 +3184,6 @@ mod sysmem_cache_tests {
             want,
             "data sysmem GPU_CACHEABLE mismatch (supported={supported}): {data_attr2:#x}"
         );
+        let _data_map = data.map().unwrap();
     }
 }
