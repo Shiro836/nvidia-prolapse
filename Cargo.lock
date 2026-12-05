@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "codec2-sys"
+version = "0.1.0"
+
+[[package]]
 name = "gralloc"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,13 @@
+[package]
+name = "codec2-sys"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Raw bindings for rm/video/nv_video.h and POSIX fence primitives used by the Codec2 boundary crate"
+
+[dependencies]
+
+[lints]
+workspace = true
