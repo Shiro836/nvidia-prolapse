@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! V0 NVDEC spike driver: decode an HEVC fixture through the native RM
-//! backend and compare against a software NV12 reference.
+//! Standalone NVDEC probe CLI: decode an HEVC or VP9 stream through the native
+//! RM backend and compare against a software NV12 reference.
 //! usage: nv-nvdec-probe <fixture-dir> <out-dir> [max-frames] [reference.nv12]
 //!        nv-nvdec-probe vp9 <in.ivf> <reference.nv12|-> [descriptor-dump]
 // Debt ledger (RUST.md "Existing code"): every workspace lint this crate still violates.
@@ -139,8 +139,8 @@ fn run() -> Result<(), Error> {
     let dir = std::path::Path::new(&args[0]);
     let out = std::path::Path::new(&args[1]);
     io("create out dir", std::fs::create_dir_all(out))?;
-    // Raw .hevc input is parsed by the Rust HEVC parser; a directory is a
-    // V0 offline fixture (stream.hevc, desc.bin, frames.txt).
+    // Raw .hevc input is parsed by the Rust HEVC parser; a directory is an
+    // offline fixture (stream.hevc, desc.bin, frames.txt).
     let (bitstream, descriptors, mut frames, luma_w, luma_h, w, h);
     if dir.is_file() {
         bitstream = io("read stream", std::fs::read(dir))?;

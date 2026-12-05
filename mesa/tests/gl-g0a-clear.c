@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  *
- * G0a: EGL surfaceless + GLES2 context on the nvrm gallium driver,
+ * EGL surfaceless + GLES2 context on the nvrm gallium driver:
  * glClear of a renderbuffer, glReadPixels must return the exact colour.
  *
  *   cc -std=c11 -I<mesa>/include gl-g0a-clear.c -L<build>/src/egl -lEGL \
@@ -108,6 +108,6 @@ main(void)
    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
    eglDestroyContext(dpy, ctx);
    eglTerminate(dpy);
-   printf("%s\n", fails ? "G0a FAIL" : "G0a PASS");
+   printf("%s\n", fails ? "nvrm clear: FAIL" : "nvrm clear: PASS");
    return fails ? 1 : 0;
 }

@@ -7,8 +7,8 @@
 //! HEVC_SET_TILE_SIZES (setup + 0x600), FILTER_BUFFER, INTRA_TOP, 0x4dc, slot 16 = current target,
 //! EXECUTE.
 //!
-//! Side buffers use the layout proven bit-exact by the V0 path (`nv_bionic_native::nvdec::decode_hevc`,
-//! tinygrad ops_nv.py): filter sub-buffers of 608 / 4864 / 152 / 2000 bytes per luma row,
+//! Side buffers use the layout proven bit-exact by `nv_bionic_native::nvdec::decode_hevc`
+//! (tinygrad `ops_nv.py`): filter sub-buffers of 608 / 4864 / 152 / 2000 bytes per luma row,
 //! INTRA_TOP after them, the Blackwell 0x4dc buffer 64 KiB further; colocated MVs
 //! `h64² + w64·h64/16`. All sized from the session maximum.
 use super::Decoder;
@@ -91,7 +91,7 @@ impl HevcDecoder {
             framestride: [layout.pitch / layout.bytes_per_sample; 2],
             filter: filter_layout(max_height).0,
             gptimer_max: u32::MAX,
-            general_bits: 1, // tileformat 1, GOB_2 (stock and V0)
+            general_bits: 1, // tileformat 1, GOB_2
             tail_11a: 0,
             blackwell_b: NvdecGen::of(decoder_class).blackwell_b(),
         };

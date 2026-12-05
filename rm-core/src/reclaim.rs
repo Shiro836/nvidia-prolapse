@@ -3,9 +3,9 @@
 //!
 //! Freeing memory or a VA range must not wait for GPU work: that work can be
 //! gated on a foreign `sync_file` whose producer is the freeing thread itself
-//! (Android buffer release cycle: build/fence-tracing/caller-release/
-//! FINDINGS.md). Kernel drivers solve the same problem by keeping a freed
-//! object alive until the fences that were outstanding at free time signal;
+//! (for example an Android buffer-release cycle). Kernel drivers solve the same
+//! problem by keeping a freed object alive until the fences that were
+//! outstanding at free time signal;
 //! the slot pool here already does it for semaphore slots (`HeldSlots` in
 //! gpu.rs, keyed by token). This is the same for RM mappings, memory objects
 //! and VA ranges: at free time the caller records, for every queue with

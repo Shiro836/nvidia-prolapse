@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Hardware-invariant diagnostics for the vast.ai harness (feature
-//! `diagnostics` only; production bridges never compile this module).
+//! Hardware-invariant diagnostics (feature `diagnostics` only; production
+//! bridges never compile this module).
 //! Read-only queries of the same public RM controls the backend itself uses.
 //! Nothing here relaxes a contract: every value is reported exactly, and
 //! decisions remain those of `capabilities`, `fences` and `compat`.

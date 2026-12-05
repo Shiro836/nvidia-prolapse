@@ -11,8 +11,8 @@
 //! - stock un-tiles in MapVideoFrame with CUDA kernels; we copy with
 //!   the copy engine instead: the VP9 engine output (tileformat 1 on Blackwell)
 //!   is exactly the Blackwell 8-bit (luma) / 16-bit (chroma) GOB layout that the
-//!   copy engine understands through SET_SRC_BLOCK_SIZE.GOB_KIND (measured
-//!   2026-10-14, see video/README.md).
+//!   copy engine understands through SET_SRC_BLOCK_SIZE.GOB_KIND (see
+//!   `rm/video/README.md`).
 use super::{
     Allocator, BuildContext, CodecDecoder, DecodeJob, FORMAT_NV12, FORMAT_P010, FORMAT_YUV420P,
     Job, NvdecGen, PictureInfo, SurfaceLayout, SurfaceRef, VResult, VideoDevice, VideoError,

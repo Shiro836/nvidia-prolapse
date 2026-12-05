@@ -6,10 +6,9 @@ frontend, graphics command generation, image layouts, SPIR-V/NIR/NAK compiler,
 and Android HAL entrypoints. The `nvkmd` adapter supplies allocation, GPU virtual
 address binding, channels, execution and synchronization through `nv_rm.h`.
 
-The source pin is **ddaf85e353442d9d7f192fdcf1823e652e3f2ee3** (tag mesa-26.2.5,
-2026-10-14; moved from 0b97dcdd = mesa-25.2.0 on 2026-10-16). The isolated
-`build/mesa-rm-source` worktree leaves the compiler-only worktree and original
-Mesa checkout unchanged.
+The source pin is **ddaf85e353442d9d7f192fdcf1823e652e3f2ee3** (tag mesa-26.2.5).
+The isolated `build/mesa-rm-source` worktree leaves the compiler-only worktree
+and original Mesa checkout unchanged.
 
 ## nvrm (gallium GL/GLES)
 
@@ -165,8 +164,8 @@ a 3D image of depth 1 (same memory layout: one slice per level, `z_log2 = 0`), t
 `image_3d_view_as_2d_array()`, and logs the invalid usage once. Only a single-sampled single layer
 qualifies; any other 3D view of a non-3D image (multisampled, several layers, 1D) fails
 `vkCreateImageView` with a logged reason and `VK_ERROR_UNKNOWN` (as `nvk_image.c` reports invalid image
-parameters) instead of reaching nil's assert, which release builds keep. Upstream Mesa main (2026-10-23)
-still asserts. Reproducer: `tests/nvk-3d-view-of-2d-image.c` (aborts before; after: the 3DMark view is
+parameters) instead of reaching nil's assert, which release builds keep. Upstream Mesa main
+still asserts. Reproducer: `tests/nvk-3d-view-of-2d-image.c` (aborts without the patch; with it, the 3DMark view is
 created and a 3D view of a 4x multisampled image returns an error; the stock ICDs accept both).
 `nvk-angle-nan-preserve-min-max.patch`: driconf `nvk_force_nan_preserve_min_max` (RADV's
 `radv_force_nan_preserve_min_max` mechanism -> spirv `workarounds.force_nan_preserve_min_max`),
@@ -175,7 +174,7 @@ Since Mesa 26 `nir_opt_algebraic` folds `max(x, 0)` to `x` when `x` is provably 
 except for NaN and the FMax is not NaN-preserving, which GLSL.std.450 FMax from ANGLE never is;
 Mesa's GLSL frontend keeps float min/max NaN-preserving and NVIDIA FMNMX/stock return the
 non-NaN operand. GTA SA's vehicle specular `max(pow(x<0, 10.0), 0.0)` rendered car paint black
-under ANGLE on 26.2 (`tests/vk-nan-minmax.c`, live A/B 2026-10-16).
+under ANGLE on 26.2 (`tests/vk-nan-minmax.c`).
 
 Mesa util patches for the shader disk cache, applied to the NVK and the GL tree (upstream-style messages in each file):
 `mesa-disk-cache-create-with-path.patch` (`disk_cache_create_with_path()`: a cache at an absolute,
@@ -251,9 +250,8 @@ The upstream Android frontend deserves separate runtime validation:
 `nvk_android.c` uses CPU waits for incoming native fences; its release hook
 waits the queue idle and returns `-1`, and does not independently consume the
 passed wait-semaphore array. The deployment therefore uses our separately source-built `vulkan.nvidia.so`
-HAL for ANB/AHB/sync semantics. Its actual bionic64/32 ANB tests and real
-Android ANGLE window/AHB pixel gates passed on 2026-10-12; the upstream NVK
-Android hooks are not the deployed synchronization implementation.
+HAL for ANB/AHB/sync semantics. The upstream NVK Android hooks are not the
+deployed synchronization implementation.
 
 Source files retain
 their upstream MIT/copyright notices. This document does not claim the Waydroid
@@ -269,7 +267,7 @@ r30 toolchain at `/opt/android-ndk` (the older r29 Vulkan headers lack required
 1.4 types). Existing `hal/out` driver artifacts are preserved.
 
 `NVHAL_SOURCE_RM` explicitly selects `libvulkan_nouveau.so` and skips the
-proprietary NVIDIA D1 first-fence workaround. Mesa's syncobj backend may validly
+proprietary NVIDIA first-fence workaround. Mesa's syncobj backend may validly
 return fd -1 for an already-signalled exported sync_file. The HAL's existing
 ANB/AHB and ASTC implementations remain in use: this pinned NVK does not provide
 the Android external-memory hardware-buffer extension itself.

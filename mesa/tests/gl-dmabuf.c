@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  *
- * G2: dma-buf import/export and native fences on the nvrm gallium driver,
+ * dma-buf import/export and native fences on the nvrm gallium driver,
  * with Vulkan (our NVK on the same RM backend) as the second party.
  *
  *   gl-dmabuf <vendor-substring> [--vk]

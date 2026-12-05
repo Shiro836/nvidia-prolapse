@@ -94,10 +94,9 @@ pub const FORMAT_YUV420P: u32 = 3;
 /// library). The bit is the generation bit stock libnvcuvid 615.71.09 sets in its decoder capability word
 /// for that class (ELF 0x30970); every per-generation branch below tests that word with the masks of [`NvdecGen`]. Classes
 /// with bit 0 (Volta and older) decode nothing in stock 615 and are refused here too (the 580 branch of stock still
-/// decodes on them). CFB0 (GB202, local + rental),
-/// C9B0 (AD107), C7B0 (GA106) and C4B0 (TU116) ran this library's decoder bit-exact against stock and FFmpeg
-/// (rental run 20261015-nvdec-xgen3); the rest are refused unless `NV_VIDEO_UNTESTED_CLASSES=1`
-/// ([`untested_classes_allowed`]).
+/// decodes on them). CFB0 (GB202), C9B0 (AD107), C7B0 (GA106) and C4B0 (TU116)
+/// ran this library's decoder bit-exact against stock and FFmpeg; the rest are
+/// refused unless `NV_VIDEO_UNTESTED_CLASSES=1` ([`untested_classes_allowed`]).
 pub const NVDEC_CLASSES: [(u32, &str, u32, bool); 11] = [
     (0xd2b0, "Rubin GR10x", 0x0200_0000, false),
     (0xceb0, "Blackwell GB10B/GB10C", 0x0100_0000, false),
@@ -349,8 +348,7 @@ pub fn engine_gob_kinds(decoder_class: u32, bytes_per_sample: u32) -> [u32; 2] {
 }
 
 /// Whether the engine output layout copy_out assumes for this class was verified bit-exact
-/// (copy of a decoded surface against a software decoder): CFB0 locally (2026-10-14) and
-/// C9B0/C7B0/C4B0 in the cross-generation run 20261015-nvdec-xgen3 (31/31 bit-exact on each).
+/// (copy of a decoded surface against a software decoder) on CFB0, C9B0, C7B0, and C4B0.
 /// On these classes the pre-Blackwell standard block-linear output (GOB kind 0) and the
 /// Blackwell GOB kinds 1/2 are measured, not assumed.
 pub fn output_layout_verified(decoder_class: u32) -> bool {

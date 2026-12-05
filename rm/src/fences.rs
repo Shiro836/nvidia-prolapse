@@ -694,8 +694,7 @@ mod tests {
     }
     #[test]
     fn nested_and_linux_uapi_fields_match_supplemental_c_oracle() {
-        // build/gpu-coverage/cp2-nested-contracts.c: independent public C
-        // offsets and widths, LP64 output plus ILP32 static assertions.
+        // Offsets and widths verified against public C headers on LP64 and ILP32.
         assert_eq!(
             (std::mem::offset_of!(GemClose, handle), size_of::<u32>()),
             (0, 4)

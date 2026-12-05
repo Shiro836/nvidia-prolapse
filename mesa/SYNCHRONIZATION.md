@@ -1,4 +1,4 @@
-# Native synchronization ownership (caller-side, candidate F2)
+# Native synchronization ownership (caller-side)
 
 The backend implements Mesa's `vk_sync` contract without an ordinary-path
 worker. Submission, status, reset, host signal, CPU waits, export/import,
@@ -94,8 +94,8 @@ Without care, a binary wait behind it (Mesa's THREADED branch waits
 WAIT_PENDING with no timeout before moving the payload) or a fence/semaphore
 SYNC_FD export (Mesa waits WAIT_PENDING first) blocked until the thread ran,
 i.e. until the deferred submission's own timeline dependency was signalled,
-possibly by the blocked thread itself (vast 2026-10-14: opaque probe consumer
-vkQueueSubmit and sync-fd probe vkGetFenceFdKHR each blocked 6.25 s). Fence
+possibly by the blocked thread itself (opaque-probe consumer
+vkQueueSubmit and sync-fd probe vkGetFenceFdKHR can otherwise block). Fence
 export there is valid usage (VUID-VkFenceGetFdInfoKHR-handleType-01454 has no
 "depends on" clause). The patched `vk_queue_reserve_binary_signals` binds each
 binary signal of a deferred submission at vkQueueSubmit to the payload it
@@ -131,17 +131,14 @@ Per-batch tail slots are 512 bytes (<= 10 waits / 7 signals inline); larger
 batches use retained overflow segments released at retirement.
 
 Doorbell ordering (Volta+): GPFIFO entries and GP_PUT live in VRAM written
-through BAR1. Candidate F2 rang the doorbell through the BAR0 usermode page
-with no flush and lost kicks: with idle gaps between submits the host acted on
-the doorbell before the GP_PUT write was visible, a batch stayed unexecuted for
-> 2.1 s and retired 22 us after the next doorbell
-(`device::reclaim_tests::every_submitted_batch_runs_without_a_later_doorbell`,
-`build/fence-tracing/deferred-reclaim/kick-test-*`). An idle queue's last batch
-is then stranded forever — the SystemUI/Launcher hangs, where the drained batch
-had no foreign dependency. Fix: on Hopper+ the usermode page is allocated with
-NV_HOPPER_USERMODE_A_PARAMS {bBar1Mapping = 1} (as public UVM does,
-`nv_gpu_ops.c:5646-5659`; stock 615 also rings through such a BAR1 page,
-runtime-observed in `build/fence-tracing/deferred-reclaim/stock-userd/`), so
+through BAR1. Ringing the doorbell through the BAR0 usermode page without a
+BAR1 flush can lose kicks when idle gaps separate submits: the host acts on
+the doorbell before the GP_PUT write is visible, stranding an idle queue's
+last batch until some later doorbell
+(`device::reclaim_tests::every_submitted_batch_runs_without_a_later_doorbell`).
+On Hopper+ the usermode page is allocated with
+`NV_HOPPER_USERMODE_A_PARAMS {bBar1Mapping = 1}` (as public UVM does,
+`nv_gpu_ops.c:5646-5659`, matching stock 615's BAR1 doorbell page), so
 the doorbell follows GP_PUT on the same BAR1 posted-write path: fence, GP_PUT,
 fence, doorbell, no read. Volta..Ada only have the BAR0 page: GP_PUT is read
 back through BAR1 (UVM's flush, `uvm_turing_host.c:224-229`) and checked
@@ -189,10 +186,9 @@ publishes loss on error, and is cancelled and joined at teardown.
 
 `rm-core/src/reclaim.rs`, `rm/src/device.rs` `reclaim_*`. GPU work can legitimately be gated on
 a foreign sync_file whose producer is the thread that is freeing memory
-(Android: the release fence of a buffer needs the app's next frame). The former
-`nv_rm_free`/`nv_rm_unbind` drained every queue's last token first and so
-deadlocked SystemUI's RenderThread in `vkGetMemoryFdPropertiesKHR` until kernel
-timeouts (`build/fence-tracing/caller-release/FINDINGS.md`). Now:
+(Android: the release fence of a buffer needs the app's next frame). Draining
+every queue's last token inside `nv_rm_free`/`nv_rm_unbind` would deadlock
+SystemUI's RenderThread in `vkGetMemoryFdPropertiesKHR`. Instead:
 
 * `nv_rm_free` evicts the CPU VMA (not GPU-visible) and drops the id at once;
   `nv_rm_va_free` takes the VA's mapping ids. Both record, under Inner (the

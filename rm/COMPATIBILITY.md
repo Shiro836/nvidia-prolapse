@@ -1,24 +1,21 @@
 # Compatibility implementation — source contracts and measured tuples
 
-**2026-10-13 event-driven fence implementation; local correctness gates pass.**
+**Event-driven fence implementation.**
 Ordinary completion, exported fence errors and channel faults remain distinct.
 One owner waits on public RM HOST/RC events, jobs and retained producer FDs;
 no periodic maintenance tick or ordinary-work age watchdog remains. Work and
 final signals share a submission. Ownership, cancellation, notification ordering
 and selective watch sets are documented in `mesa/SYNCHRONIZATION.md`.
-Current source passes local5090/open615 host/Android64/Android32 async plus16
-core/HAL gates, long ordinary/opaque waits and bounded owned-gate teardown.
-95 CPU tests and six links/37 exports pass. No deployment or
-all-driver runtime promotion. Earlier rental records retain their source hashes.
 
-
-2026-10-13: automatic performance policy removed after stock-policy investigation; prior hardware bundles retain their exact historical scope. The T1 Vast.ai sweep exposed portability defects; the repair pass now has targeted runtime evidence under `build/vast-results/20261012-fixes/`. Match every result to its recorded bundle hash, GPU, exact driver, flavour and CPU ABI. Source coverage and successful builds do not establish support on untested tuples. The active Waydroid installation is not changed by these tests.
+Source coverage and successful builds do not establish support on untested tuples.
+Match every test result to its recorded GPU, exact driver, kernel-module flavour,
+and CPU ABI.
 
 ## Exact ABI and capability decisions
 
-`src/compat.rs` and generated `compat_data.rs` select an exact release from independently compiled public C declarations, preserving branch backports. The union contains335 recognized versions;225 have complete client ABI evidence.110 older versions and every unknown version fail before opening a device. Of the225,137 have the fixed semaphore-fence interface used here; the other88 require a different synchronization implementation. Regenerate with `tools/generate-compat.py`; inputs/provenance stay private.
+`src/compat.rs` and generated `compat_data.rs` select an exact release from independently compiled public C declarations, preserving branch backports. Every unknown version fails before opening a device. Regenerate with `rm/tools/driver-profile.py` or `rm/tools/generate-compat.py`.
 
-`src/capabilities.rs` intersects explicit known classes with the RM class list and checks the queried ISA against the supported3D/compute pair. RM ISA is not converted arithmetically to SM: GB20x0xa04/0xc00 meansSM120, GA1000x802 meansSM80, and TU116/TU1170x703 meansSM75 while preserving the real chipset identity. Copy engines are selected through the queried graphics partner list and matching per-engine class list, then allocated with version1 and the discovered engine ordinal; an absent or ambiguous partner fails explicitly. Maxwell/Pascal use pre-Volta submission; Volta and newer use a selected USERMODE class. Unknown families fail by name. Host module flavour, exact PCI/subsystem membership, platform and execution remain independent requirements; consult `build/gpu-coverage/matrix.md` from the repository root.
+`src/capabilities.rs` intersects explicit known classes with the RM class list and checks the queried ISA against the supported 3D/compute pair. RM ISA is not converted arithmetically to SM: GB20x 0xa04/0xc00 means SM120, GA100 0x802 means SM80, and TU116/TU117 0x703 means SM75 while preserving the real chipset identity. Copy engines are selected through the queried graphics partner list and matching per-engine class list, then allocated with version 1 and the discovered engine ordinal; an absent or ambiguous partner fails explicitly. Maxwell/Pascal use pre-Volta submission; Volta and newer use a selected USERMODE class. Unknown families fail by name. Host module flavour, exact PCI/subsystem membership, platform and execution remain independent requirements.
 
 ## Source changes and invariants
 
@@ -56,4 +53,4 @@ all-driver runtime promotion. Earlier rental records retain their source hashes.
 - Imported foreign sync-files retain owned descriptors and feed userspace-serviced GPU gates; no production NVIDIA DRM WAIT callback is installed. A five-second teardown wait deschedules channels before freeing backing. An unresponsive kernel ioctl can still exceed that wall-clock deadline; external fence errors are not completion or proof of rendered data.
 - CPU pages4/16/64KiB are accounted for, but kernel compat behavior, non-x86 device cacheability, untested old-driver aliases and pre-Turing devices still need hardware gates. Sampled small-BAR, Maxwell/Pascal copy, TU11x graphics and bionic x86 paths now have tuple-specific evidence; this does not validate non-x86 hardware or complete Android images. FullCTS/soak are separate.
 
-Offline verification commands: `cargo test --offline --no-default-features --lib` (hardware fixtures remain ignored), `cargo clippy --offline --no-default-features --lib -- -D warnings`, public C ABI/packet oracles and `build/gpu-coverage/cpu-backend-check.py`. Linked Mesa builds use `mesa/build.py`. Local and rented-host tests are authorized for the repair pass; deployment and full Waydroid/VM testing are separate work. Final event implementation counts and hashes are in `build/fence-tracing/event-cpu-links-gated/` and `build/fence-tracing/event-final-runtime/`; historical compatibility reports remain in `build/gpu-coverage/implementation-status.json`.
+Offline verification commands: `cargo test --offline --no-default-features --lib` (hardware fixtures remain ignored), `cargo clippy --offline --no-default-features --lib -- -D warnings`, and public C ABI/packet oracles. Linked Mesa builds use `mesa/build.py`.

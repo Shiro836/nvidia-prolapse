@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  *
- * D1: rendering into a LINEAR colour buffer with a depth buffer bound, and
+ * Rendering into a LINEAR colour buffer with a depth buffer bound, and
  * into LINEAR buffers whose pitch is not a 128 B multiple. NVK never
  * programs a LAYOUT_PITCH colour target in those cases (nvk_rendering_linear,
  * nvk_cmd_draw.c:935-963) and renders through a block-linear shadow; nvrm

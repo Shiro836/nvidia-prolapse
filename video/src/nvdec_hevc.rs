@@ -8,7 +8,7 @@
 //! per-frame descriptor: `nvdec_hevc_pic_s` (276 bytes) + the 12-byte
 //! Blackwell extension, zero padded to 0x200, then tile sizes at 0x200,
 //! zero padded to 0x300 bytes per frame. It replaces the offline Python
-//! fixture generator: for the two V0 fixtures (x265 640x360, comma 1952x1216
+//! fixture generator: for both reference fixtures (x265 640x360, comma 1952x1216
 //! with 3 tile columns) the output is byte-identical (see the
 //! `NVDEC_FIXTURE_DIRS` test).
 //!

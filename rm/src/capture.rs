@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! Opt-in command-stream capture and per-submission GPU timestamps for
-//! performance measurement (perf work, 2026-10-15). Off by default; when the
+//! performance measurement. Off by default; when the
 //! configuration below is absent the backend's cost is one `Option` check and
 //! one clock read per submit, a configuration read (property lookup) once per
 //! second, a bind-table entry per bind, and one atomic load per fence export.
 //!
 //! Configuration is read at device open and, while absent, again by submit at
-//! most every [`ARM_POLL`] ("late arming", 2026-10-16): setting the properties
+//! most every [`ARM_POLL`] (late arming): setting the properties
 //! (or, on the host, nothing: the environment cannot change) on a process that
 //! is already running arms it within a second, so an intermittent bug can be
 //! captured in the process that shows it without a restart. A late arm enables

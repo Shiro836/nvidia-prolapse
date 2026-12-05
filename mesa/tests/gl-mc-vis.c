@@ -1,7 +1,8 @@
-/*
- * Minecraft visual bugs on nvrm (2026-10-15): clip control, depth clamp and
- * copy_image (ES 3.1 context). Self-checking against analytic expectations,
- * so the same binary run on llvmpipe validates the expectations.
+/* SPDX-License-Identifier: MIT
+ *
+ * Clip control, depth clamp, and copy_image on nvrm (ES 3.1 context).
+ * Self-checking against analytic expectations, so the same binary run on
+ * llvmpipe validates the expectations.
  *
  * Why: Minecraft Bedrock (bgfx/RenderDragon; libminecraftpe.so carries the
  * strings EXT_clip_control, EXT_depth_clamp, OES/EXT_copy_image,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! One NVDEC channel: TSG on the NVDEC0 runlist, SYNC context share, host
-//! GPFIFO channel, decoder-class object (setup facts as in the V0 spike,
-//! nvdec.rs), plus a 64-bit completion timeline on an RM semaphore surface so
+//! GPFIFO channel, decoder-class object (see `nvdec.rs`), plus a 64-bit
+//! completion timeline on an RM semaphore surface so
 //! that completion is observable without CPU polling: the CPU waits on a
 //! sync_file of that surface, other channels acquire its payload.
 //!
@@ -255,7 +255,7 @@ impl NvdecChannel {
 /// GB202/615 (0xc661 + params), AD102/610.57.04 and GA106/550.107.02 (0xc361,
 /// NULL params). Allocating 0xc661 with bBar1Mapping on a pre-Hopper GPU fails
 /// NV_ERR_INVALID_ARGUMENT (usermode_api.c: no pBar1VF there, mem.c
-/// memConstructCommon(NULL)): the 20261015 A2000 session_create failure.
+/// memConstructCommon(NULL)).
 pub(crate) fn nvdec_usermode_class(classes: &[u32]) -> Option<u32> {
     [0xc661, 0xc361].into_iter().find(|c| classes.contains(c))
 }

@@ -10,4 +10,4 @@ frames of the 1080p 30 fps cut used by the video gallery, scaled to 640x360 yuv4
 
 `aom_hidden_640`: temporal units with up to several hidden (alt-ref) frames, show_existing_frame.
 `svt_grain_640`: film grain on shown and hidden frames, show_existing_frame of grain frames.
-Both decode bit-exact against libdav1d (grain applied) on an RTX 5090 (2026-10-14).
+Both decode bit-exact against libdav1d (grain applied) on an RTX 5090.

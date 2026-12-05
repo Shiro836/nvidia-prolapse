@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  *
- * D2: empty vertex streams and index ranges. Pre-Turing 3D classes have no
+ * Empty vertex streams and index ranges. Pre-Turing 3D classes have no
  * stream/index size methods, only end addresses; an empty range is bound to
  * the zero page with end = zero_page - 1, as NVK's nvk_mme_bind_vb /
  * nvk_mme_bind_ib (nvk_cmd_draw.c:3641-3668, 3740-3777).

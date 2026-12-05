@@ -94,7 +94,7 @@ cs-gfx passes even unordered on this host (the compute -> 3D switch orders it), 
 CS -> FS case against corruption, not ordering. On Blackwell B the colour barrier is PIXEL_SHADER_BARRIER
 (words 0x80000378, 0x800003dd = method 0x0f74, then INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI) instead of
 WAIT_FOR_IDLE, as NVIDIA's driver emits it (libnvidia-eglcore.so 615.78.08 E 0xc65e10 / E 0xc64090).
-10-24 (RTX 5090): 480 rounds per case at spin 0 / 300 / 2000 / 20000, all PASS; stock PASS; unordered FAIL on
+RTX 5090: 480 rounds per case at spin 0 / 300 / 2000 / 20000, all PASS; stock PASS; unordered FAIL on
 both (colour 60/60 and compute 57-60/60 bad rounds). 0 Xid.
 
 ## vk-cs-join-reuse.c (compute -> compute barriers on re-executed and split command buffers)
@@ -119,16 +119,14 @@ INLINE_SIZE_INLINE_384 for the 384-byte V04 / V05 QMDs, then LOAD_INLINE_QMD_DAT
 compute work (libnvidia-eglcore.so 615.78.08 E 0xd35a90 / E 0xd345d0 / E 0xd33fb0 / E 0xd36060);
 the first barrier of a command buffer and every barrier after 0x24 chained dispatches + QMDs keep
 the method path.
-10-24 (RTX 5090, Blackwell B): reuse / double / clear / split at spin 0, 2000, 20000, 20 executions each, all
+RTX 5090 (Blackwell B): reuse / double / clear / split at spin 0, 2000, 20000, 20 executions each, all
 PASS; unordered FAIL (5/5 executions). Push dump of one execution: 40 inline QMDs, 76 dependency decrements,
 3 INVALIDATE_SHADER_CACHES{FLUSH_DATA} + 1 WAIT_FOR_IDLE (first barrier, two chain-limit fallbacks, the
 pending last barrier at vkEndCommandBuffer) where NVK without the join QMDs emits 16 flush-form invalidates.
 vk-barrier-order on the same build: 40 rounds at spin 0 / 300 / 2000 / 20000 PASS, unordered FAIL; its push
 dump goes from 90 to 78 WAIT_FOR_IDLE and 37 to 25 flush-form invalidates (the compute -> compute barrier of
 each round). 0 Xid.
-10-25 (RTX 5090, under load, the class gate widened to c7c0..cec0): reuse / double / clear / split at spin 0,
-2000, 20000 PASS, unordered FAIL, 40 inline QMDs; vk-barrier-order 4 spins PASS, unordered FAIL. 0 Xid.
-10-25, driver 580.178.04: RTX 3060 (GA106, AMPERE_COMPUTE_B) and RTX 4060 (AD107, ADA_COMPUTE_A): every
+Driver 580.178.04: RTX 3060 (GA106, AMPERE_COMPUTE_B) and RTX 4060 (AD107, ADA_COMPUTE_A): every
 mode and spin PASS, 40 inline QMDs (256-byte V03, no INLINE_384), 76 dependency decrements, 1 WAIT_FOR_IDLE
 per execution; the unordered control passes on both GPUs with NVK (it fails with NVIDIA's driver there),
 so on these GPUs it does not show that the barriers do the ordering. RTX 2060 (TU106): join path off as
@@ -145,7 +143,7 @@ intended (0 inline QMDs), every mode PASS. vk-barrier-order: 4 spins PASS on all
 
 PASS = CWD_MEMBAR_TYPE 3 (L1_MEMBAR) from Turing to Blackwell B (word 11 for c5c0..c9c0, word 35 for cbc0,
 word 19 for cdc0 / cec0) and 0 on Volta (c3c0), as NVIDIA's driver builds its QMDs (libnvidia-eglcore.so
-615.78.08 QMD template ELF 0xaa12a0, tails ELF 0xaa1338 / 0xaa14c7 / 0xaa13d3). 10-25: PASS.
+615.78.08 QMD template ELF 0xaa12a0, tails ELF 0xaa1338 / 0xaa14c7 / 0xaa13d3).
 
 ## nak-qmd-dependency.c (QMD dependency field setters of the built NVK, every layout they serve)
 
@@ -157,7 +155,7 @@ word 19 for cdc0 / cec0) and 0 on Volta (c3c0), as NVIDIA's driver builds its QM
 
 Counter, DEPENDENT_QMD0/1 and invalidates set on a zeroed QMD of c7c0, c9c0 (V03_00), cbc0 (V04_00), cdc0 and
 cec0 (V05_00); every word must equal the bits NVIDIA's driver writes for that layout (list in the file header;
-the V03 second dependent pointer goes to word 9). PASS = all five classes "ok". 10-25: PASS.
+the V03 second dependent pointer goes to word 9). PASS = all five classes "ok".
 
 ## vk-zcull-depth.c (depth-tested rendering with ZCULL active on the RM backend)
 
@@ -175,7 +173,7 @@ quad hidden everywhere), readback; clear 0.0 + GREATER, LOAD + GREATER, readback
 depth value is compared exactly with a CPU model. PASS = 0 mismatches. ZCULL is in use when the
 "plane" depth image is larger than the "no plane" one, and `NVK_DEBUG=push_dump` shows
 SET_ZCULL_STORAGE_*, CLEAR_ZCULL_REGION, LOAD_ZCULL and STORE_ZCULL.
-2026-10-24, RTX 5090, 615.78.08: NVK with ZCULL info from GR_GET_ZCULL_INFO = PASS 40 frames (plane
+RTX 5090, 615.78.08: NVK with ZCULL info from GR_GET_ZCULL_INFO = PASS 40 frames (plane
 image 375,424 B vs 327,680 B; push dump of 2 frames: 6 SET_ZCULL_STORAGE_A, 4 CLEAR_ZCULL_REGION, 2
 LOAD_ZCULL, 4 STORE_ZCULL); stock 615.78.08 PASS; NVK without ZCULL info PASS (both images 327,680 B).
 RM values on GB202: width/height align 1360/32, pixels per aliquot 10880, aliquots 5120, region
@@ -198,7 +196,7 @@ context buffer 0x1b9600 B, alignment 0x1000.
 The host build reads driconf from files (expat), hence DRIRC_CONFIGDIR; Android builds embed
 00-nvk-defaults.conf (`-Dexpat=disabled` -> driconf_static.h). Compute dispatch of
 `max(pow(d,10),0)*2`, `clamp(pow(d,10),0,1)`, `min(-pow(d,10),0)` for d = -0.5, 0.5, -2, 0.
-2026-10-16, RTX 5090: NVK 26.2.5 unpatched = NaN for max/min at d < 0 (clamp 0); stock 615.71.09 =
+RTX 5090: NVK 26.2.5 unpatched = NaN for max/min at d < 0 (clamp 0); stock 615.71.09 =
 0 for every engine name; patched NVK with engine "ANGLE" = PASS, engine "nvk-nan-test" or "ANGLEx" =
 NaN (upstream), `nvk_force_nan_preserve_min_max=true` in the environment = PASS for any engine.
 
@@ -231,7 +229,7 @@ the stream and check it with `rm/tools/nvcap_publish.py`:
     NV_RM_CAPTURE=$T/cap VK_DRIVER_FILES=build/nvk-host/native-rm-icd.json $T/vk-shader-reuse 300 7 8 64
     python3 rm/tools/nvcap_publish.py $T/cap/cap-*.bin
 
-2026-10-19, GB202: with both patches 902 submits, 343 copy-engine copies, 300 instruction
+GB202: with both patches 902 submits, 343 copy-engine copies, 300 instruction
 invalidates, 600 program-address uses, 0 errors (every use after its copy, the acquire and the
 invalidate; 256 B aligned; prefetch inside the copied range). Without them (same pin): no copies, no
 instruction invalidate, 0x80-aligned addresses, 8 of 8 uses flagged.
@@ -254,7 +252,7 @@ Every result is checked; exit 77 means the device has no compute-only family.
 vkCmdCopyImage and read back by vkCmdCopyImageToBuffer, every block compared. That queue has no copy engine, so
 these copies are compute work, and a view that reinterprets a compressed level as blocks gets its layer stride
 from that single level: layers past the first need one view per layer. Exit 77 = no compute-only family.
-10-25 (RTX 5090): PASS on NVK + Rust RM and on the stock driver. 0 Xid.
+RTX 5090: PASS on NVK + Rust RM and on the stock driver. 0 Xid.
 
 ## nvrm (gallium GL/GLES) tests
 

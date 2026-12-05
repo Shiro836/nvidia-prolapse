@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: MIT
  *
  * gl-capture-late-arm: the Rust RM perf capture (rm/src/capture.rs) armed
- * on a process that is already rendering, without a restart (2026-10-16, for
- * catching an intermittent bug such as the GTA SA flicker in the process that
- * shows it). On Android the trigger is `setprop debug.nvrm.capture <dir>`; on
+ * on a process that is already rendering, without a restart (for catching
+ * intermittent bugs in a running process). On Android the trigger is `setprop debug.nvrm.capture <dir>`; on
  * the host the same poll reads the environment, which this program changes at
  * run time with setenv().
  *

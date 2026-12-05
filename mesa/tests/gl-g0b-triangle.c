@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  *
- * G0b: EGL surfaceless + GLES2 on the nvrm gallium driver draws through
+ * EGL surfaceless + GLES2/3 on the nvrm gallium driver draws through
  * NAK-compiled shaders; the readback is compared with a reference image
  * produced by the same program on another driver (llvmpipe).
  *
@@ -253,6 +253,6 @@ main(int argc, char **argv)
    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
    eglDestroyContext(dpy, ctx);
    eglTerminate(dpy);
-   printf("%s\n", fails ? "G0b FAIL" : "G0b PASS");
+   printf("%s\n", fails ? "nvrm triangle: FAIL" : "nvrm triangle: PASS");
    return fails ? 1 : 0;
 }

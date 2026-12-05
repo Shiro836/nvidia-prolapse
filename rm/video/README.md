@@ -106,7 +106,7 @@ Copy engine, not a shader: the measured engine output is a layout the copy engin
   tiles), CbCr = Blackwell 16-bit GOB (16×8-byte tiles); GOBs in 1-wide, 2-high blocks.
   Mesa NIL `CopyGOBBlackwell2D1BPP` / `CopyGOBBlackwell2D2BPP` are these layouts, and the
   Blackwell copy class reads them with `SET_SRC_BLOCK_SIZE.GOB_KIND = 1 / 2` (clc9b5.h).
-  Measured 2026-10-14: tileformat 0 = 8×2 sector "TBL" layout (not copy-engine readable),
+  Observed tile formats: tileformat 0 = 8×2 sector "TBL" layout (not copy-engine readable),
   tileformat 2 = 16×16 tiles. H.264 (both setups) and HEVC with tileformat 1 write the same
   Blackwell kinds 1/2 (measured: kinds 0/0 differ in ~30% of bytes, 1/2 bit-exact).
 - 10-bit (HEVC Main 10, VP9 profile 2, AV1 10-bit incl. film grain): the session is created with
@@ -155,7 +155,7 @@ with metadata OBUs HDR_CLL/HDR_MDCV reports the same values, matching libdav1d's
 An AV1 temporal unit that carries per-frame metadata for several frames reports the unit's
 metadata for each of them.
 
-## Coverage (RTX 5090, 615.71.09, 2026-10-14) — all bit-exact vs libvpx through the C ABI
+## VP9 coverage (RTX 5090, 615.71.09) — all bit-exact vs libvpx through the C ABI
 
 | Stream | Feature | Frames |
 |---|---|---|
@@ -167,7 +167,7 @@ metadata for each of them.
 | e4k (3840x2160, 4 tile columns, frame-parallel 0) | 4K timing | 30 |
 | profile 1/2 | `E_UNSUPPORTED` (unit test) | — |
 
-## H.264 / HEVC coverage (RTX 5090, 615.71.09, 2026-10-14) — `nv-video-avc-test`, bit-exact vs FFmpeg software decode
+## H.264 / HEVC coverage (RTX 5090, 615.71.09) — `nv-video-avc-test`, bit-exact vs FFmpeg software decode
 
 Host test: `target/release/nv-video-avc-test <in.h264|in.hevc> <ref.nv12|-> <max_w> <max_h>` (one
 Annex-B access unit per `nv_video_decode`). Descriptor-level checks against stock captures:
@@ -200,7 +200,7 @@ session decodes on NVDEC0. Throughput on one Blackwell engine already covers the
 formats this library supports (8-bit H.264 up to 4096², HEVC/VP9/AV1 up to 8192²); the limit
 shows as serialisation across concurrent sessions, not as a wrong picture.
 
-## AV1 coverage (RTX 5090, 615.71.09, 2026-10-14) — bit-exact vs libdav1d through the C ABI
+## AV1 coverage (RTX 5090, 615.71.09) — bit-exact vs libdav1d through the C ABI
 
 | Stream (libaom) | Feature | Frames |
 |---|---|---|
@@ -213,7 +213,7 @@ shows as serialisation across concurrent sessions, not as a wrong picture.
 | rav1e_360 (rav1e `-s 10 --quantizer 120`, testsrc2) | separate U/V delta q, segmentation ±, loop_filter_delta_enabled = 0 | 20 |
 | aom_hidden_640 (`testdata/`, libaom cpu-used 6, 2x2 tiles, lag 35, auto-alt-ref; BBB 640x360) | units of up to several hidden alt-ref frames (gallery `av1_aom` "needs 6, 4 free" fix) | 40 |
 | svt_grain_640 (`testdata/`, SVT-AV1 preset 8 film-grain=12; BBB 640x360) | film grain on hidden frames, show_existing_frame of grain frames | 40 |
-| gallery av1_svt / av1_aom / av1_grain (BBB 1080p, `build/video-gallery`) | as above at 1920x1080 | 150 each |
+| gallery av1_svt / av1_aom / av1_grain (BBB 1080p) | as above at 1920x1080 | 150 each |
 | aom_superres (`--superres-mode=1 --superres-denominator=12`) | key frame bit-exact; inter frames → `E_UNSUPPORTED` ("AV1 superres on inter frames", engine error_status 0xb/0xd, needs a stock capture) | 1 of 10 |
 
 Descriptor level vs stock captures (`dump_jobs` in `video/src/av1/tests.rs`): pic_s, +0x244 word, tile info,

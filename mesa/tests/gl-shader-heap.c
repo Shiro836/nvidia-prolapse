@@ -1,7 +1,7 @@
-/*
- * nvrm shader heap growth (Minecraft Bedrock in-world, 2026-10-15: loading a
- * world aborted with "nvrm: shader heap (4194304 B) exhausted" — the heap was
- * one fixed 4 MiB BO; now NVK's growable contiguous arena).
+/* SPDX-License-Identifier: MIT
+ *
+ * nvrm shader heap growth: exercises the growable contiguous shader arena
+ * past 4 MiB and verifies reclaim after deleting programs.
  *
  * Links N distinct programs whose fragment shaders are long unrolled integer chains
  * (each a few KiB of SASS, together well past 4 MiB), keeps them all alive and

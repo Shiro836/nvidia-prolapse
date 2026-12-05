@@ -205,9 +205,8 @@ mod tests {
     use super::*;
     #[test]
     fn compiler_c_abi_matches_independent_c_oracle() {
-        // Independent real-header C probes: compiler/check.c and
-        // build/gpu-coverage/compiler-layout-probe.py. GNU32/64 and all five
-        // NDK r29 Android targets agree per pointer width; no driver calls.
+        // Real-header C layout probes (`mesa/compiler/check.c`) across GNU32/64
+        // and all five NDK r29 Android targets agree per pointer width.
         #[cfg(target_pointer_width = "64")]
         let expected = [48, 8, 0, 8, 16, 20, 24, 28, 32, 44];
         #[cfg(target_pointer_width = "32")]

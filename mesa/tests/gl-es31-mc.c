@@ -2,11 +2,11 @@
  *
  * GLES 3.1 app gate modelled on Minecraft Bedrock's renderer (RenderDragon/bgfx).
  *
- * Measured 2026-10-15 (build/nvrm-mc): every one of the 14,290 shaders in MC's
- * assets/renderer/materials/<name>.material.bin is "#version 310 es" (ESSL_310 is the
- * only platform shipped); fragment shaders use up to 5 std430 SSBO blocks (1,915),
- * textureGather (2,163), samplerCubeArray via GL_EXT_texture_cube_map_array (1,702),
- * centroid varyings; 44 compute shaders use image load/store, SSBOs and atomicAdd.
+ * Every shader in MC's assets/renderer/materials/<name>.material.bin is
+ * "#version 310 es" (ESSL_310 is the only platform shipped); fragment shaders
+ * use up to 5 std430 SSBO blocks, textureGather, samplerCubeArray via
+ * GL_EXT_texture_cube_map_array, and centroid varyings; compute shaders use
+ * image load/store, SSBOs, and atomicAdd.
  * On an ES 3.0 context bgfx's init fails glBindBuffer(GL_SHADER_STORAGE_BUFFER) and
  * glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY) with GL errors, MC never calls
  * glCompileShader for a material and presents bgfx clears only: a black screen.

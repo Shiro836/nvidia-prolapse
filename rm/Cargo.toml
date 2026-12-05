@@ -46,7 +46,7 @@ zerocopy.workspace = true
 log.workspace = true
 
 [features]
-# vast.ai hardware-invariant probe only; never enabled for the NVK bridge.
+# Hardware-invariant probe only; never enabled for the NVK bridge.
 diagnostics = []
 
 [lints]

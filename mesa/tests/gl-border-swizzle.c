@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  *
- * D4: border colour with texture swizzles, luminance/alpha formats and sRGB
+ * Border colour with texture swizzles, luminance/alpha formats and sRGB
  * (OES_texture_border_clamp, GL_CLAMP_TO_BORDER). The sampler's border
  * colour is returned without the texture header's swizzle, so it must be
  * pre-swizzled per view (NVK nvk_sampler.c:250-283; nvrm uses st's

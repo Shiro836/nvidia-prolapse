@@ -294,7 +294,7 @@ pub fn build_pic_s(i: &PicInputs) -> [u8; PIC_S_SIZE] {
     put(p, f::GPTIMER, gptimer(h.upscaled_width, h.frame_height));
     put(p, f::STREAM_LEN, u64::from(i.stream_len));
     // +0x54 = 0xffff only on blackwell_b classes: stock stores it at ELF 0x40a48 inside the
-    // `caps & 0x1ec00000` block of the AV1 builder (objdump, 2026-10-15); Ada av1 traces: 0.
+    // `caps & 0x1ec00000` block of the AV1 builder; Ada writes 0.
     if i.blackwell_b {
         put(p, f::RESERVED12, 0xffff);
     }

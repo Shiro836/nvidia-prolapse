@@ -1,14 +1,14 @@
-> **Superseded threading (2026-10-13):** the RM worker described below was removed.
-> Submission, waits and retirement now run on caller threads; the five-second
+> **Superseded threading:** the RM worker described below was removed.
+> Submission, waits and retirement run on caller threads; the five-second
 > batch watchdog and kernel WAIT paths are gone. Current contract:
 > [SYNCHRONIZATION.md](SYNCHRONIZATION.md). Kernel limits quoted below still apply.
 
 # Async transport contract and measured kernel limits
 
-**2026-10-13 timeout correction (newer than the boost investigation):** the
-five-second batch watchdog is an unimplemented correctness repair, not a valid
-NVIDIA invariant. Display-active5090 reports CUDA timeout=1/RM watchdog flags6
-but completes6.25s and9.5s kernels. Disassembly confirms the attribute tests RUNNING,
+**Timeout note:** the
+five-second batch watchdog is not a valid NVIDIA invariant. Display-active 5090
+reports CUDA timeout=1/RM watchdog flags 6
+but completes 6.25 s and 9.5 s kernels. Disassembly confirms the attribute tests RUNNING,
 not a duration. Ordinary Mesa signals currently use capped DRM fences too;
 WAIT can hide installation failure and kernel foreign-wait cleanup cannot be
 universally bounded.

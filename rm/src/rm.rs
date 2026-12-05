@@ -1493,9 +1493,8 @@ impl Device {
     /// then backs it with the BAR1 doorbell page pBar1VF): the doorbell write
     /// then travels the same BAR1 posted-write path as the GPFIFO/GP_PUT
     /// writes that precede it, so it cannot overtake them. Public NVIDIA UVM
-    /// does exactly this on Hopper+ (nv_gpu_ops.c:5646-5659), and stock 615
-    /// rings its doorbell through such a BAR1 page (runtime observation:
-    /// build/fence-tracing/deferred-reclaim/stock-userd/). Earlier classes
+    /// does exactly this on Hopper+ (nv_gpu_ops.c:5646-5659), matching the
+    /// proprietary driver's BAR1 usermode doorbell page. Earlier classes
     /// only have the BAR0 page (gpu.rs kick keeps a BAR1 read-back there).
     pub(crate) fn map_usermode_class(self: &Rc<Self>, class: u32) -> Result<Mapping> {
         let handle = if class >= 0xc661 {
@@ -2369,8 +2368,7 @@ mod select_tests {
             ..Default::default()
         }
     }
-    /// Multi-GPU container (the 20261015-nvdec-xgen Turing/Ada/Blackwell
-    /// rentals): RM lists every host GPU, only one /dev/nvidiaN is granted.
+    /// Multi-GPU container: RM lists every host GPU, only one `/dev/nvidiaN` is granted.
     fn container(minor: u32) -> io::Result<()> {
         match minor {
             0 => Err(IoError::from(ErrorKind::PermissionDenied)),

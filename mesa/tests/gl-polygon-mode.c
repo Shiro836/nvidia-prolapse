@@ -1,12 +1,13 @@
-/*
+/* SPDX-License-Identifier: MIT
+ *
  * GL_NV_polygon_mode on nvrm (ES 3.1 context).
  *
  * Why: Minecraft Bedrock (RenderDragon/bgfx, libminecraftpe.so imports the name
  * "glPolygonMode" and no polygon_mode extension string) calls
  * glPolygonMode(GL_FRONT_AND_BACK, GL_FILL) once per frame on GLES. Mesa's
- * eglGetProcAddress returns the PolygonMode dispatch stub, which on ES had no
- * implementation: "GL_INVALID_OPERATION in glPolygonMode(invalid call)" per frame
- * (2026-10-15, ~1,034 per 75 s). With NV_polygon_mode the slot is installed on ES.
+ * eglGetProcAddress returns the PolygonMode dispatch stub, which without
+ * NV_polygon_mode raises GL_INVALID_OPERATION on ES. With NV_polygon_mode the
+ * slot is installed on ES.
  *
  * Checks (analytic, no comparator driver: llvmpipe does not expose the extension):
  *   1. GL_NV_polygon_mode listed; glPolygonModeNV and glPolygonMode resolve.

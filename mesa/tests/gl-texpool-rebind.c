@@ -2,7 +2,7 @@
  *
  * gl-texpool-rebind: texture fetches of a batch that is still executing when
  * the NEXT batch on the channel rebinds the texture header / sampler pool
- * (GTA SA flicker, 2026-10-16: whole final pass of a frame sampled zeros).
+ * (regression test: final pass of a frame must not sample zeros).
  *
  * nvrm gives every submission batch its own TIC/TSC pool (a 4-slot ring,
  * nvrm_texture.c) and binds it with SET_TEX_HEADER_POOL at the batch's first

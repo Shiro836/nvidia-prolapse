@@ -5,7 +5,7 @@ on the host GPU like tests/vulkan/run.py. Flat scene must be byte-identical to
 llvmpipe (host Mesa via glvnd); the gradient scene is reported (<=1 LSB interpolation differences
 are expected and do not fail). Missing artifacts fail loudly.
 
-Capability gate (G2): gl-dmabuf.c (built without Vulkan) prints the EGL extension string and must
+Capability gate: gl-dmabuf.c (built without Vulkan) prints the EGL extension string and must
 pass on each ABI: EGL_EXT_image_dma_buf_import(_modifiers), EGL_MESA_image_dma_buf_export,
 EGL_ANDROID_native_fence_sync and EGL_KHR_wait_sync present, a texture exported as a dma-buf and
 re-imported reads/samples/writes back exactly, and a native fence fd from eglDupNativeFenceFDANDROID
@@ -113,7 +113,7 @@ def main():
                 if ("OpenGL ES 3." not in log or "coverage differences 0," not in log
                         or not maxd or int(maxd.group(1)) > 1):
                     failed = True
-        # G2 capability gate: dma-buf import/export + native fence round trip.
+        # Capability gate: dma-buf import/export + native fence round trip.
         cap = out / f"gl-dmabuf-{target}"
         subprocess.run([must(NDK / f"bin/{TRIPLES[target]}33-clang"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                         "-DNVRM_NO_VULKAN", f"-I{must(ROOT / f'build/mesa-gl-source{SFX}/include')}",

@@ -175,8 +175,8 @@ const KIND_ZF32_X24S8: u32 = 0xc3;
 /// picks GENERIC_MEMORY for every image regardless of FORMAT, but pre-Turing
 /// separates pitch from block-linear kinds, so attr FORMAT PITCH (0) made RM
 /// map Maxwell/Pascal block-linear images with a pitch kind and every ROP
-/// write raised Xid 13 (P100 closed 550.54.14, run 20261014-p100ab; same GPU
-/// on 580 kindOverride passes). Block-linear generic requests therefore ask
+/// write raised Xid 13 (observed on GP100 with closed 550.54.14; 580
+/// kindOverride passes). Block-linear generic requests therefore ask
 /// for FORMAT BLOCK_LINEAR with a 32-bit element depth, exactly as RM's own
 /// external-mapping path does to obtain a block-linear kind
 /// (nv_gpu_ops.c nvGpuOpsGetExternalAllocPtes: FORMAT BLOCK_LINEAR + DEPTH,
@@ -184,14 +184,13 @@ const KIND_ZF32_X24S8: u32 = 0xc3;
 ///
 /// Depth/stencil kinds are chosen by RM only for NVOS32_TYPE_DEPTH/STENCIL,
 /// from Z_TYPE, ZS_PACKING and DEPTH (memmgrChooseKind_TU102 → ChooseKindZ;
-/// an IMAGE request always gets a colour/generic kind, which is what the
-/// P100/P40 550 runs measured: kind 0x11 requested, refused). The request per
+/// an IMAGE request always gets a colour/generic kind, refusing kind 0x11 on
+/// GP100/GP102 550). The request per
 /// kind mirrors memmgrChooseKindZ_TU102's attribute → kind table, extended by
 /// the pre-Turing ZF32 kind (Z32 FLOAT, which Turing folds into GENERIC).
-/// Measured closed-KM chooser (typed_va_kind_sweep, runs 20261015-rm-r19/b:
-/// P100 550.54.14 + 580.178.04, P40 550.163.01 + 550.142, GTX 1080 Ti
-/// 535.309.01, GTX TITAN X 580.159.03, GTX 1080 580.173.02: all 240 rows
-/// identical), TYPE_DEPTH + BLOCK_LINEAR: FIXED Z16 (any depth) → 0x01;
+/// Measured closed-KM chooser across GP100 (550.54.14, 580.178.04), GP102
+/// (550.142, 550.163.01, 535.309.01), GM200 (580.159.03) and GP104
+/// (580.173.02), TYPE_DEPTH + BLOCK_LINEAR: FIXED Z16 (any depth) → 0x01;
 /// FIXED S8Z24|X8Z24 → 0x11; FIXED Z24S8 (depth 16..64) | Z24X8 → 0x46;
 /// Z24S8/S8 packing + DEPTH_8 (FIXED or FLOAT) → 0x2a; FLOAT Z32 → 0x7b;
 /// FLOAT Z32_X24S8 → 0xc3; every other combination and every TYPE_STENCIL
@@ -310,9 +309,8 @@ fn mapping_plan_paged(
     // with kindOverride: closed 580.178.04 on GP100 refuses kindOverride 0x2a
     // (virtmemMapTo memmgrIsKind FB_IS_KIND_SUPPORTED, RM 0x1f) while its
     // chooser grants 0x2a for TYPE_DEPTH + S8 + DEPTH_8, and that kind renders
-    // S8 correctly on GP100 (P100 550.54.14 vk-depth S8_UINT, run
-    // 20261015-rm-r19b). Stock never uses kindOverride for memory objects;
-    // RM picks the kind (observed in stock's RM alloc requests).
+    // S8 correctly on GP100 (closed 550.54.14). Stock never uses kindOverride
+    // for memory objects; RM picks the kind.
     let s8_chooser = generic_kind != KIND_GENERIC && kind == Some(KIND_S8);
     let typed = kind.is_some() && (!compat.supports_kind_override() || s8_chooser);
     if pages == rm::PhysicalPages::Huge2M {
@@ -2304,16 +2302,14 @@ impl Queue {
     /// store, libnvidia-eglcore.so.615.78.08 E 0xa814a0). The
     /// doorbell must not reach the GPU host before the GP_PUT write is
     /// visible, or the host sees no new work and an idle queue's last batch
-    /// is stranded until some later doorbell (measured: with a BAR0 doorbell
-    /// and no flush, a batch stayed unexecuted > 2.1 s and ran 22 us after the
-    /// next doorbell; build/fence-tracing/deferred-reclaim/kick-test-*).
+    /// is stranded until some later doorbell (with a BAR0 doorbell and no
+    /// flush, a batch can stay unexecuted for seconds until the next kick).
     /// * Hopper+ (bar1_doorbell): the doorbell page is mapped through BAR1
     ///   (rm.rs map_usermode_class), the same posted-write path as GP_PUT, so
-    ///   write ordering suffices: fence, GP_PUT, fence, doorbell. This is the
-    ///   stock 615 sequence (sfence; GP_PUT stores; sfence; doorbell stores,
-    ///   doorbell through a BAR1 usermode page — runtime-verified, see
-    ///   stock-userd/) and UVM's (uvm_turing_host.c:231-235 with the
-    ///   bBar1Mapping doorbell from nv_gpu_ops.c:5646-5659).
+    ///   write ordering suffices: fence, GP_PUT, fence, doorbell. This matches
+    ///   stock 615 (sfence; GP_PUT stores; sfence; BAR1 doorbell stores) and
+    ///   UVM (`uvm_turing_host.c:231-235` with the `bBar1Mapping` doorbell from
+    ///   `nv_gpu_ops.c:5646-5659`).
     /// * Volta..Ada (BAR0 doorbell page only): BAR0 and BAR1 writes reach
     ///   different GPU units, so GP_PUT is read back through BAR1 first (a
     ///   non-posted read completes only after earlier posted BAR1 writes
