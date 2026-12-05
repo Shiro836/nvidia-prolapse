@@ -1245,34 +1245,34 @@ fn main() {
 
     // SAFETY: both devices are idle; destroy in reverse order.
     unsafe {
-        producer.destroy_fence.expect("loaded")(producer.handle, exported_fence, ptr::null())
-    };
+        producer.destroy_fence.expect("loaded")(producer.handle, exported_fence, ptr::null());
+    }
     // SAFETY: idle.
     unsafe {
-        consumer.destroy_fence.expect("loaded")(consumer.handle, imported_fence, ptr::null())
-    };
+        consumer.destroy_fence.expect("loaded")(consumer.handle, imported_fence, ptr::null());
+    }
     // SAFETY: idle.
     unsafe { consumer.destroy_fence.expect("loaded")(consumer.handle, done, ptr::null()) };
     // SAFETY: idle.
     unsafe {
-        producer.destroy_semaphore.expect("loaded")(producer.handle, exported_sem, ptr::null())
-    };
+        producer.destroy_semaphore.expect("loaded")(producer.handle, exported_sem, ptr::null());
+    }
     // SAFETY: idle.
     unsafe {
-        consumer.destroy_semaphore.expect("loaded")(consumer.handle, imported_sem, ptr::null())
-    };
+        consumer.destroy_semaphore.expect("loaded")(consumer.handle, imported_sem, ptr::null());
+    }
     producer.destroy_buffer(&upload);
     producer.destroy_buffer(&shared);
     consumer.destroy_buffer(&readback);
     consumer.destroy_buffer(&imported);
     // SAFETY: idle.
     unsafe {
-        producer.destroy_command_pool.expect("loaded")(producer.handle, producer.pool, ptr::null())
-    };
+        producer.destroy_command_pool.expect("loaded")(producer.handle, producer.pool, ptr::null());
+    }
     // SAFETY: idle.
     unsafe {
-        consumer.destroy_command_pool.expect("loaded")(consumer.handle, consumer.pool, ptr::null())
-    };
+        consumer.destroy_command_pool.expect("loaded")(consumer.handle, consumer.pool, ptr::null());
+    }
     // SAFETY: all child objects destroyed.
     unsafe { producer.destroy_device.expect("loaded")(producer.handle, ptr::null()) };
     // SAFETY: all child objects destroyed.
