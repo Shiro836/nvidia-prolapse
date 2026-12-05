@@ -1654,7 +1654,7 @@ fn record_queue(d: &Arc<DeviceState>, q: VkQueue) {
             q.cast::<c_void>(),
             d.handle.cast::<c_void>().cast_const(),
             "VkQueue",
-        )
+        );
     };
     queue_put(q, Arc::clone(d));
 }

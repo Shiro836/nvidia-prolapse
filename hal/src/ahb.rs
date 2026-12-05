@@ -1163,6 +1163,10 @@ unsafe fn yuv_layout_bindable(
 }
 
 #[expect(
+    clippy::too_many_lines,
+    reason = "validates AHB match, YUV bindability, creates ICD image, and replays metadata"
+)]
+#[expect(
     clippy::many_single_char_names,
     reason = "w/m/b/d mirror the AHB wrapper/mutable/buffer/device conventions"
 )]

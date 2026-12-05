@@ -3349,8 +3349,8 @@ pub(crate) unsafe fn cmd_copy_buffer_to_image(
                 layout,
                 1,
                 &raw const b,
-            )
-        };
+            );
+        }
         jobs.push(DecodeJob {
             ai: Arc::clone(&ai),
             mip,
@@ -3416,7 +3416,7 @@ pub(crate) unsafe fn cmd_copy_image_to_buffer(
                 dst,
                 1,
                 &raw const b,
-            )
+            );
         };
     }
     true

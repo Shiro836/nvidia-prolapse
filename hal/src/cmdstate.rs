@@ -625,7 +625,7 @@ unsafe fn bind_sets2_shadow(e: &CmdEntry, info: *const VkBindDescriptorSetsInfo)
     }
     if !i.pNext.is_null() {
         with_cs(e, |s| {
-            s.mark_lost("vkCmdBindDescriptorSets2 with a pNext structure")
+            s.mark_lost("vkCmdBindDescriptorSets2 with a pNext structure");
         });
         return;
     }
@@ -725,7 +725,7 @@ unsafe fn push2_shadow(e: &CmdEntry, info: *const VkPushConstantsInfo) {
                 .is_some_and(CmdComputeState::has_compute_push);
         if compute || has_prev {
             with_cs(e, |s| {
-                s.mark_lost("vkCmdPushConstants2 with a pNext structure")
+                s.mark_lost("vkCmdPushConstants2 with a pNext structure");
             });
         }
         return;
@@ -828,7 +828,7 @@ unsafe fn push_desc2_shadow(e: &CmdEntry, info: *const VkPushDescriptorSetInfo) 
     }
     if !i.pNext.is_null() {
         with_cs(e, |s| {
-            s.mark_lost("vkCmdPushDescriptorSet2 with a pNext structure")
+            s.mark_lost("vkCmdPushDescriptorSet2 with a pNext structure");
         });
         return;
     }
@@ -848,8 +848,8 @@ unsafe fn push_desc2_shadow(e: &CmdEntry, info: *const VkPushDescriptorSetInfo) 
             i.set,
             i.descriptorWriteCount,
             i.pDescriptorWrites,
-        )
-    };
+        );
+    }
 }
 
 unsafe extern "C" fn cs_cmd_push_descriptor_set2(
@@ -888,7 +888,7 @@ unsafe extern "C" fn cs_cmd_push_descriptor_set2_khr(
 
 fn template_lost(e: &CmdEntry) {
     with_cs(e, |s| {
-        s.mark_lost("push descriptors through a descriptor update template")
+        s.mark_lost("push descriptors through a descriptor update template");
     });
 }
 
