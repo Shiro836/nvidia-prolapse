@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Build the Vulkan test programs that tests/vulkan/run.py runs, for the host and both Android ABIs.
 
   build/native-vulkan-probe/      probe-<target> (compute + copy), interop-<target> (dma-buf + sync_fd between
@@ -8,17 +9,25 @@
   hal/out/host/                   the HAL's host test programs (hal/Makefile); the Android ones come from
                                   hal/build-nvk-tests.py
 
-target = host (cc) | android (x86_64) | android32 (i686), NDK r29 API 33 (android/provision.sh). No GPU is used.
+target = host | android (x86_64) | android32 (i686), NDK API 33 (android/provision.sh). No GPU is used.
 """
+import os
 from pathlib import Path
+import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-NDK = ROOT / "build/android-work/ndk/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64/bin"
-COMPILERS = {"host": "cc", "android": str(NDK / "x86_64-linux-android33-clang"),
-             "android32": str(NDK / "i686-linux-android33-clang")}
-WARN = ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+DEFAULT_NDK = ROOT / "build/android-work/ndk/android-ndk-r29"
+NDK_ROOT = Path(os.environ.get("NDK", str(DEFAULT_NDK if DEFAULT_NDK.is_dir() else Path("/opt/android-ndk"))))
+NDK_BIN = NDK_ROOT / "toolchains/llvm/prebuilt/linux-x86_64/bin"
+CARGO = os.environ.get("CARGO", "cargo")
+
+TARGETS = {
+    "host": (None, None, None),
+    "android": ("x86_64-linux-android", "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER", NDK_BIN / "x86_64-linux-android33-clang"),
+    "android32": ("i686-linux-android", "CARGO_TARGET_I686_LINUX_ANDROID_LINKER", NDK_BIN / "i686-linux-android33-clang"),
+}
 
 
 def run(*command, **kwargs):
@@ -36,13 +45,26 @@ def main():
     for stage, name in (("vert", "vertex"), ("frag", "fragment")):
         run("glslangValidator", "-V", shaders / f"offscreen.{stage}", "-o", graphics / f"{name}.spv")
         run("spirv-val", graphics / f"{name}.spv")
-    for target, cc in COMPILERS.items():
-        run(cc, *WARN, HERE / "native-vulkan-probe.c", "-ldl", "-o", core / f"probe-{target}")
-        run(cc, *WARN, HERE / "native-vulkan-interop.c", "-ldl", "-o", core / f"interop-{target}")
-        run(cc, *WARN, HERE / "native-vulkan-submit-cost.c", "-ldl", "-o", core / f"submit-cost-{target}")
-        if target == "host":  # the NDK r29 Vulkan headers predate VK_KHR_copy_memory_indirect
-            run(cc, *WARN, HERE / "native-vulkan-copy-indirect.c", "-ldl", "-o", core / f"copy-indirect-{target}")
-        run(cc, *WARN, HERE / "native-vulkan-offscreen.c", "-ldl", "-o", graphics / f"probe-{target}")
+
+    target_dir = ROOT / "target"
+    for label, (triple, linker_env, linker_path) in TARGETS.items():
+        env = os.environ.copy()
+        cmd = [CARGO, "build", "--offline", "--locked", "--release", "-p", "vk-probes",
+               "--manifest-path", str(ROOT / "Cargo.toml")]
+        if triple is not None:
+            env[linker_env] = str(linker_path)
+            cmd.extend(["--target", triple])
+            bin_dir = target_dir / triple / "release"
+        else:
+            bin_dir = target_dir / "release"
+        run(*cmd, env=env)
+        shutil.copy2(bin_dir / "native-vulkan-probe", core / f"probe-{label}")
+        shutil.copy2(bin_dir / "native-vulkan-interop", core / f"interop-{label}")
+        shutil.copy2(bin_dir / "native-vulkan-submit-cost", core / f"submit-cost-{label}")
+        if label == "host":
+            shutil.copy2(bin_dir / "native-vulkan-copy-indirect", core / f"copy-indirect-{label}")
+        shutil.copy2(bin_dir / "native-vulkan-offscreen", graphics / f"probe-{label}")
+
     run("make", "-C", ROOT / "hal", "out/host/anb-roundtrip", "out/host/astc-roundtrip", "out/host/etc2-roundtrip",
         "out/host/ahb-roundtrip", "out/host/ahb-yuv")
     print(f"Built the Vulkan test programs into {core}, {graphics} and {ROOT / 'hal/out/host'}")

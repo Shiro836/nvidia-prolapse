@@ -74,6 +74,12 @@ name = "hal-sys"
 version = "0.1.0"
 
 [[package]]
+name = "libc"
+version = "0.2.191"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
 name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -234,6 +240,20 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "vk-probes"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nv-rm-core",
+ "thiserror",
+ "vk-test-sys",
+]
+
+[[package]]
+name = "vk-test-sys"
+version = "0.1.0"
 
 [[package]]
 name = "zerocopy"

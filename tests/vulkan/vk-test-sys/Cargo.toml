@@ -1,0 +1,11 @@
+[package]
+name = "vk-test-sys"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Raw bindgen bindings of Vulkan 1.4, Android HAL/AHB/ANB/MediaCodec, Linux sync/dma-heap, and host EGL/GLES3 for probe and test crates"
+
+[lints]
+workspace = true

@@ -1,0 +1,45 @@
+[package]
+name = "vk-probes"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Shared Vulkan probe helpers and independent Vulkan compute/graphics/interop/copy-indirect/submit-cost probes"
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "native-vulkan-probe"
+path = "src/bin/native-vulkan-probe.rs"
+test = false
+
+[[bin]]
+name = "native-vulkan-offscreen"
+path = "src/bin/native-vulkan-offscreen.rs"
+test = false
+
+[[bin]]
+name = "native-vulkan-interop"
+path = "src/bin/native-vulkan-interop.rs"
+test = false
+
+[[bin]]
+name = "native-vulkan-copy-indirect"
+path = "src/bin/native-vulkan-copy-indirect.rs"
+test = false
+
+[[bin]]
+name = "native-vulkan-submit-cost"
+path = "src/bin/native-vulkan-submit-cost.rs"
+test = false
+
+[dependencies]
+libc = "=0.2.191"
+nv-rm-core = { path = "../../rm-core" }
+thiserror.workspace = true
+vk-test-sys = { path = "vk-test-sys" }
+
+[lints]
+workspace = true
