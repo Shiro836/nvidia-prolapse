@@ -32,6 +32,27 @@ index 93a60e3047b91efb89394fddacacf927009f26d6..4b8bd2ea5b16557265c2db1b4ca23241
      'lima', 'llvmpipe', 'nouveau', 'panfrost', 'r300', 'r600', 'radeonsi',
      'rocket', 'softpipe', 'svga', 'tegra', 'v3d', 'vc4', 'virgl', 'zink',
    ],
+@@ -921,5 +922,20 @@ option(
+   'nvk-rm-rust-lib',
+   type : 'string',
+   value : '',
+   description : 'Path of the nvkmd backend over the Rust RM, the static library libnvkmd_rm.a.'
+ )
++
++option(
++  'nvrm-backend',
++  type : 'combo',
++  value : 'rust',
++  choices : ['rust', 'c'],
++  description : 'Implementation of the nvrm Gallium driver.'
++)
++
++option(
++  'nvrm-rust-lib',
++  type : 'string',
++  value : '',
++  description : 'Path of the Rust nvrm Gallium driver static library libnvrm_gallium.a.'
++)
 diff --git a/src/egl/drivers/dri2/egl_dri2.c b/src/egl/drivers/dri2/egl_dri2.c
 index edee4ffc3ff5518a4be238f16353ac9b1051e970..a4a49ea973765f994120ffeb0d43691be95d6f3d 100644
 --- a/src/egl/drivers/dri2/egl_dri2.c
@@ -117,7 +138,18 @@ diff --git a/src/gallium/targets/dri/meson.build b/src/gallium/targets/dri/meson
 index c526ffef4a1ba7680eece261ee1db649aa8cdba6..17359f20bc29b5663f2bd95a0e544b32f720024a 100644
 --- a/src/gallium/targets/dri/meson.build
 +++ b/src/gallium/targets/dri/meson.build
-@@ -61,7 +61,7 @@ libgallium_dri = shared_library(
+@@ -22,6 +22,10 @@ if host_machine.cpu_family() == 'x86' and not with_glx_read_only_text
+   gallium_dri_ld_args += [cc.get_supported_link_arguments('-Wl,--no-error-rwx-segments')]
+ endif
+ 
++if with_gallium_nvrm and get_option('nvrm-backend') == 'rust'
++  gallium_dri_link_depends += [get_option('nvrm-rust-lib')]
++endif
++
+ dri_sym = configure_file(input : 'dri.sym.in', output : 'dri.sym', configuration : sym_config)
+ 
+ if with_ld_version_script
+@@ -61,7 +65,7 @@ libgallium_dri = shared_library(
      driver_kmsro, driver_v3d, driver_vc4, driver_freedreno, driver_etnaviv,
      driver_tegra, driver_i915, driver_svga, driver_virgl,
      driver_panfrost, driver_iris, driver_lima, driver_zink, driver_d3d12,

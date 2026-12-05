@@ -943,9 +943,6 @@ pub(crate) fn screen_create_impl(
     // SAFETY: `fd` is a live DRM fd.
     let dup_fd = unsafe { os_dupfd_cloexec(fd) };
 
-    let mut va_heap = VmaHeap::empty();
-    va_heap.init(NV_RM_VA_START, NV_RM_VA_END - NV_RM_VA_START);
-
     // SAFETY: zero-initializing plain C struct before `nv_rm_open` populates it.
     let rm_info = unsafe { MaybeUninit::<NvRmInfo>::zeroed().assume_init() };
 
@@ -962,7 +959,7 @@ pub(crate) fn screen_create_impl(
         bar_full: false,
         debug_stats: false,
         glsl_types_ref: false,
-        va_heap: Mutex::new(va_heap),
+        va_heap: Mutex::new(VmaHeap::empty()),
         submit_lock: Mutex::new(()),
         shader_arena: Mutex::new(ShaderArena::empty()),
         bo_cache: Mutex::new(BoCache::default()),
@@ -973,6 +970,10 @@ pub(crate) fn screen_create_impl(
         stat_submits: AtomicU64::new(0),
         stat_cpu_waits: AtomicU64::new(0),
     });
+    // `util_vma_heap` holds an intrusive `list_head`, so initialize it in place on the heap.
+    if let Ok(mut heap) = screen.va_heap.lock() {
+        heap.init(NV_RM_VA_START, NV_RM_VA_END - NV_RM_VA_START);
+    }
 
     // SAFETY: PCI BDF from `drmGetDevice2`; `rm` and `rm_info` are writable outputs.
     let status = unsafe {
