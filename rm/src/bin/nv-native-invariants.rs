@@ -40,7 +40,7 @@ fn res(r: &Result<(), String>) -> String {
 fn facts_json(f: &diagnostics::VersionFacts) -> String {
     format!(
         "{{\"version\":{},\"client_abi\":{},\"semsurf_fences\":{},\"semsurf_bind\":{},\"kind_override\":{},\"external_memory\":{},\"identify_object\":{}}}",
-        esc(f.version),
+        esc(&f.version),
         res(&f.client_abi),
         res(&f.semsurf_fences),
         f.semsurf_bind,

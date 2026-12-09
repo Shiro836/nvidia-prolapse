@@ -86,7 +86,7 @@ impl Object {
             .client
             .control(device.subdevice, 0x20800147, &mut partners)?;
         let mut params = crate::capabilities::copy_engine_parameters(
-            device.client.compat,
+            &device.client.compat,
             class.get(),
             &partners,
             |engine| {
@@ -247,7 +247,7 @@ fn effective_kind(kind: Option<u32>, generic_kind: u32, compressed_memory: bool)
 
 #[cfg(test)]
 fn mapping_plan(
-    compat: crate::compat::Compat,
+    compat: &crate::compat::Compat,
     offset: u64,
     length: u64,
     allocation_size: u64,
@@ -277,7 +277,7 @@ fn mapping_plan(
 // architecture facts); a parameter struct would only rename them.
 #[allow(clippy::too_many_arguments)]
 fn mapping_plan_paged(
-    compat: crate::compat::Compat,
+    compat: &crate::compat::Compat,
     offset: u64,
     length: u64,
     allocation_size: u64,
@@ -482,7 +482,7 @@ impl AddressSpace {
             KIND_GENERIC
         };
         let plan = mapping_plan_paged(
-            self.device.client.compat,
+            &self.device.client.compat,
             offset,
             length.get(),
             u64_from_usize(memory.size),
@@ -622,6 +622,254 @@ fn check_word(i: usize) -> u32 {
 fn gp_put(put: usize) -> u32 {
     u32::try_from(put).expect("GP_PUT stays below the ring's entry count")
 }
+/// Cross-generation in-process GPU canary used to gate provisional ABI profiles
+/// for unknown newer major driver branches before activation.
+///
+/// Exercises VA space, TSG (`CHANNEL_GROUP`), context share (`CTXSHARE` on
+/// Volta+), GPFIFO channel, Copy Engine, and `GPFIFO_SCHEDULE`, then performs
+/// a 256-byte CE DMA copy of a known magic pattern followed by a CE semaphore
+/// release and verifies exact readback.
+pub(crate) fn canary_check(device: &Rc<Device>) -> Result<()> {
+    const CANARY_WORDS: usize = 64;
+    const CANARY_SEMAPHORE_MAGIC: u32 = 0x5a7e_c0de;
+    const CANARY_WAIT: Duration = Duration::from_secs(2);
+
+    fn magic_word(index: usize) -> u32 {
+        0xca11_ab1eu32 ^ check_word(index).wrapping_mul(0x9e37_79b9)
+    }
+
+    let caps = crate::capabilities::query(device)?;
+    let modern = caps.usermode.is_some();
+
+    let space = AddressSpace::new(device)?;
+    let source = device.allocate_vram(4096)?;
+    let destination = device.allocate_vram(4096)?;
+    let completion_mem = device.allocate_aligned(4096, 4096, false, true)?;
+    let error_mem = device.allocate_vram(4096)?;
+    let ring_mem = if modern {
+        device.allocate_gpfifo_ring(QUEUE_ENTRIES * 8)?
+    } else {
+        device.allocate_aligned(65536, 4096, true, true)?
+    };
+    let userd_mem = if modern {
+        Some(device.allocate_userd()?)
+    } else {
+        None
+    };
+    let command_mem = device.allocate_aligned(4096, 4096, false, true)?;
+
+    let src_va = space.map(&source)?;
+    let dst_va = space.map(&destination)?;
+    let completion_va = space.map(&completion_mem)?;
+    let ring_va = space.map(&ring_mem)?;
+    let command_va = space.map(&command_mem)?;
+
+    let mut src = source.map()?;
+    let mut dst = destination.map()?;
+    let mut completion = completion_mem.map()?;
+    let mut error_notifier = error_mem.map()?;
+    let mut ring = ring_mem.map()?;
+    let mut command = command_mem.map()?;
+
+    for i in 0..CANARY_WORDS {
+        src.write_u32(i * 4, magic_word(i))?;
+        dst.write_u32(i * 4, 0)?;
+    }
+    completion.write_u32(0, 0)?;
+    for offset in (0..48).step_by(4) {
+        error_notifier.write_u32(offset, 0)?;
+    }
+    for i in 0..ring_mem.size / 4 {
+        ring.write_u32(i * 4, 0)?;
+    }
+
+    let mut group_params = abi::ChannelGroup {
+        vaspace: space.vaspace.handle.get(),
+        engine: 1,
+        ..Default::default()
+    };
+    let group = Object::new(
+        device,
+        device.handle,
+        ClassId::new(0xa06c),
+        &mut group_params,
+        vec![Rc::clone(&space.vaspace)],
+    )?;
+    let context = if modern {
+        let mut context_params = abi::ContextShare {
+            vaspace: space.vaspace.handle.get(),
+            flags: CTXSHARE_SYNC,
+            subcontext: 0,
+        };
+        Some(Object::new(
+            device,
+            group.handle,
+            ClassId::new(0x9067),
+            &mut context_params,
+            vec![Rc::clone(&group), Rc::clone(&space.vaspace)],
+        )?)
+    } else {
+        None
+    };
+
+    let mut channel_params = abi::Channel {
+        error: error_mem.handle.get(),
+        fifo_address: ring_va.address().get(),
+        entries: const { const_u32_from_usize(QUEUE_ENTRIES) },
+        context_share: context.as_ref().map_or(0, |c| c.handle.get()),
+        vaspace: 0,
+        ..Default::default()
+    };
+    if let Some(userd) = &userd_mem {
+        channel_params.userd_memory[0] = userd.handle.get();
+        channel_params.userd_offsets[0] = 0;
+    }
+    let mut deps = vec![Rc::clone(&group), Rc::clone(&space.vaspace)];
+    if let Some(ctx) = &context {
+        deps.push(Rc::clone(ctx));
+    }
+    let channel = Object::new(
+        device,
+        group.handle,
+        ClassId::new(caps.channel),
+        &mut channel_params,
+        deps,
+    )?;
+    let mut userd = match &userd_mem {
+        Some(memory) => Userd::Owned(memory.map()?),
+        None => Userd::Rm(device.map_channel_userd(channel.handle, channel.clone())?),
+    };
+    let engine = Object::engine(
+        device,
+        &channel,
+        ClassId::new(caps.channel),
+        ClassId::new(caps.copy),
+    )?;
+    let mut token = 0u32;
+    let mut doorbell = if let Some(class) = caps.usermode {
+        device
+            .client
+            .control(channel.handle, 0xc36f0108, &mut token)?;
+        Some(device.map_usermode_class(class)?)
+    } else {
+        None
+    };
+    let bar1_doorbell = caps.usermode.is_some_and(|class| class >= 0xc661);
+    device
+        .client
+        .control(group.handle, 0xa06c0101, &mut [1u8, 0, 0])?;
+
+    let mut words = Vec::new();
+    method(&mut words, 4, 0, &[caps.copy]);
+    let src_addr = hi_lo(src_va.address().get());
+    let dst_addr = hi_lo(dst_va.address().get());
+    method(
+        &mut words,
+        4,
+        0x400,
+        &[src_addr[0], src_addr[1], dst_addr[0], dst_addr[1]],
+    );
+    method(&mut words, 4, 0x418, &[check_word(CANARY_WORDS * 4)]);
+    method(&mut words, 4, 0x300, &[2 | (1 << 7) | (1 << 8)]);
+    let comp_addr = hi_lo(completion_va.address().get());
+    method(
+        &mut words,
+        4,
+        0x240,
+        &[comp_addr[0], comp_addr[1], CANARY_SEMAPHORE_MAGIC],
+    );
+    method(&mut words, 4, 0x300, &[(1 << 2) | (1 << 3)]);
+    for (i, word) in words.iter().enumerate() {
+        command.write_u32(i * 4, *word)?;
+    }
+
+    let entry = command_va.address().get() | (u64_from_usize(words.len()) << 42) | (1 << 41);
+    ring.write_u64(0, entry)?;
+    crate::platform::device_full_barrier();
+    match &mut userd {
+        Userd::Rm(u) => {
+            u.write_u32(0x8c, 1)?;
+            crate::platform::device_full_barrier();
+            let _posted_write_flush = u.read_u32(0x8c)?;
+        }
+        Userd::Owned(u) => {
+            u.write_u32(0x8c, 1)?;
+            crate::platform::device_full_barrier();
+            if !bar1_doorbell {
+                let visible = u.read_u32(0x8c)?;
+                if visible != 1 {
+                    return Err(ChannelError::PutReadback { visible, put: 1 }.into());
+                }
+                crate::platform::device_full_barrier();
+            }
+            doorbell
+                .as_mut()
+                .ok_or(ChannelError::Doorbell)?
+                .write_u32(0x90, token)?;
+            crate::platform::device_full_barrier();
+        }
+    }
+
+    let start = Instant::now();
+    loop {
+        let value = completion.read_u32(0)?;
+        if value == CANARY_SEMAPHORE_MAGIC {
+            break;
+        }
+        if start.elapsed() >= CANARY_WAIT {
+            let err_word = error_notifier.read_u32(12).unwrap_or(0);
+            if let Err(error) = device
+                .client
+                .control(group.handle, 0xa06c0101, &mut [0u8, 0, 0])
+            {
+                diag!("provisional ABI canary unschedule failed: {error}");
+            }
+            return Err(WaitError::Timeout {
+                operation: "provisional ABI GPU canary",
+                object: format!(
+                    "canary semaphore (reads {value:#x}, expected {CANARY_SEMAPHORE_MAGIC:#x}, error notifier {err_word:#x})"
+                ),
+                limit: CANARY_WAIT,
+                elapsed: start.elapsed(),
+            }
+            .into());
+        }
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    crate::platform::device_full_barrier();
+
+    let mut readback_err = None;
+    for i in 0..CANARY_WORDS {
+        let expected = magic_word(i);
+        let actual = dst.read_u32(i * 4)?;
+        if actual != expected {
+            readback_err = Some(ChannelError::ResultMismatch {
+                word: i,
+                actual,
+                expected,
+            });
+            break;
+        }
+    }
+
+    // Teardown order: unschedule, drop doorbell/engine/userd/channel/context/group
+    // before memory mappings and VA space.
+    device
+        .client
+        .control(group.handle, 0xa06c0101, &mut [0u8, 0, 0])?;
+    drop(doorbell);
+    drop(engine);
+    drop(userd);
+    drop(channel);
+    drop(context);
+    drop(group);
+
+    if let Some(err) = readback_err {
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 /// One isolated hardware-copy smoke operation. It owns every object and mapping
 /// through completion or channel teardown. No shader compiler or Vulkan API yet.
 /// Returns the number of words verified.
@@ -2598,7 +2846,7 @@ mod compression_tests {
         const PASCAL_GENERIC: u32 = 0xfe;
         let old = crate::compat::Compat::for_version("550.54.14").unwrap();
         let new = crate::compat::Compat::for_version("580.178.04").unwrap();
-        let plan = |compat, kind, generic| {
+        let plan = |compat: &crate::compat::Compat, kind, generic| {
             mapping_plan_paged(
                 compat,
                 0,
@@ -2612,7 +2860,7 @@ mod compression_tests {
             .unwrap()
         };
         // 550 Pascal block-linear colour: FORMAT BLOCK_LINEAR, DEPTH 32, 4 KiB.
-        let p = plan(old, Some(PASCAL_GENERIC), PASCAL_GENERIC);
+        let p = plan(&old, Some(PASCAL_GENERIC), PASCAL_GENERIC);
         let typed = p.typed.as_ref().unwrap();
         assert_eq!(typed.attr, (1 << 23) | (2 << 16) | 4);
         assert_eq!(typed.format, PASCAL_GENERIC);
@@ -2621,16 +2869,16 @@ mod compression_tests {
         assert_eq!(p.flags, (1 << 8) | (1 << 4) | (1 << 15) | (1 << 3));
         assert_eq!(p.wire_kind, 0);
         // 550 Pascal pitch: unchanged FORMAT PITCH request.
-        let p = plan(old, Some(0), PASCAL_GENERIC);
+        let p = plan(&old, Some(0), PASCAL_GENERIC);
         assert_eq!(p.typed.as_ref().unwrap().attr, 1 << 23);
         assert_eq!(p.typed.as_ref().unwrap().format, 0);
         // 580 Pascal: kindOverride, no typed VA, kind on the wire (unchanged).
-        let p = plan(new, Some(PASCAL_GENERIC), PASCAL_GENERIC);
+        let p = plan(&new, Some(PASCAL_GENERIC), PASCAL_GENERIC);
         assert!(p.typed.is_none());
         assert_eq!(p.flags, (1 << 8) | (1 << 4) | (1 << 15) | (1 << 19));
         assert_eq!(p.wire_kind, PASCAL_GENERIC);
         // 550 Turing+: generic kind 0x06 keeps the old attr (RM ignores FORMAT).
-        let p = plan(old, Some(KIND_GENERIC), KIND_GENERIC);
+        let p = plan(&old, Some(KIND_GENERIC), KIND_GENERIC);
         assert_eq!(p.typed.as_ref().unwrap().attr, 1 << 23);
         // RM's kind answer: pre-Turing must match exactly; Turing+ unchecked.
         assert!(typed_kind_check(PASCAL_GENERIC, 0xfe, 0xfe).is_ok());
@@ -2673,7 +2921,7 @@ mod compression_tests {
         // Wire-level: the plan carries type and attr; the kind check stays exact.
         let old = crate::compat::Compat::for_version("550.54.14").unwrap();
         let p = mapping_plan_paged(
-            old,
+            &old,
             0,
             1 << 16,
             1 << 24,
@@ -2693,7 +2941,7 @@ mod compression_tests {
         let new = crate::compat::Compat::for_version("580.178.04").unwrap();
         let plan = |kind, generic| {
             mapping_plan_paged(
-                new,
+                &new,
                 0,
                 1 << 16,
                 1 << 24,
@@ -2821,7 +3069,7 @@ mod compression_tests {
         let compat = crate::compat::Compat::for_version("615.71.09").unwrap();
         let big = |offset, length, address| {
             mapping_plan_paged(
-                compat,
+                &compat,
                 offset,
                 length,
                 1 << 24,
@@ -2839,7 +3087,7 @@ mod compression_tests {
         assert_eq!(big(0, 8192, 1 << 34), 1 << 8);
         assert_eq!(big(0, 1 << 16, (1 << 34) + 4096), 1 << 8);
         let small = mapping_plan_paged(
-            compat,
+            &compat,
             0,
             1 << 16,
             1 << 24,
@@ -2852,7 +3100,7 @@ mod compression_tests {
         assert_eq!(small.flags & (0xf << 8), 1 << 8);
         assert!(
             mapping_plan_paged(
-                compat,
+                &compat,
                 4096,
                 1 << 16,
                 1 << 24,

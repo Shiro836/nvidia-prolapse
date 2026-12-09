@@ -63,7 +63,7 @@ pub(crate) fn exchange<T: FromBytes + IntoBytes + Immutable>(
 fn exchange_wire<T: FromBytes + IntoBytes + Immutable>(
     fd: RawFd,
     number: u8,
-    compat: Compat,
+    compat: &Compat,
     name: &str,
     value: &mut T,
     operation: &'static str,
@@ -76,6 +76,65 @@ fn exchange_wire<T: FromBytes + IntoBytes + Immutable>(
         return Err(Error::Io(operation, io::Error::last_os_error()));
     }
     wire.unpack(value)
+}
+
+/// Probe bounded zero-padded tail sizes for an allowlisted RM wire struct when
+/// running a provisional profile for an unknown newer major branch.
+///
+/// `attempt` is called with each candidate byte size `base_size + delta` and
+/// returns `Ok(rm_status)` when the ioctl itself succeeded (or `Err` on a
+/// transport/pack error). Returns `Ok(accepted_size)` on the first `rm_status == 0`.
+pub(crate) fn probe_tail_sizes(
+    compat: &Compat,
+    name: &str,
+    base_size: usize,
+    initial_status: u32,
+    mut attempt: impl FnMut(usize) -> Result<u32>,
+) -> Result<usize> {
+    if !compat.is_provisional() {
+        return Err(Error::Rm {
+            operation: "RM tail probe",
+            status: initial_status,
+        });
+    }
+    let Some(deltas) = crate::compat::tail_probe_deltas(name) else {
+        return Err(Error::Contract(format!(
+            "NVIDIA {}: provisional ABI rejected {name} with RM status {initial_status:#x} \
+             (struct is not tail-probeable; a mid-struct layout change requires an updated profile)",
+            compat.version()
+        )));
+    };
+    if !crate::compat::is_tail_probe_status(initial_status) {
+        return Err(Error::Contract(format!(
+            "NVIDIA {}: provisional ABI rejected {name} with non-size RM status {initial_status:#x}",
+            compat.version()
+        )));
+    }
+    let mut last_status = initial_status;
+    for &delta in deltas {
+        let Some(candidate) = base_size.checked_add(delta) else {
+            break;
+        };
+        let status = attempt(candidate)?;
+        if status == 0 {
+            compat.record_probed_tail_size(name, candidate)?;
+            diag!(
+                "NVIDIA {}: probed tail size for {name}: {base_size} -> {candidate} B (+{delta})",
+                compat.version()
+            );
+            return Ok(candidate);
+        }
+        last_status = status;
+        if !crate::compat::is_tail_probe_status(status) {
+            break;
+        }
+    }
+    Err(Error::Contract(format!(
+        "NVIDIA {}: provisional ABI tail-size probe failed for {name} \
+         (base {base_size} B, tried deltas {deltas:?}, last RM status {last_status:#x}); \
+         update driver profiles",
+        compat.version()
+    )))
 }
 
 /// The running kernel module's version (`NVRM version:` line of
@@ -102,7 +161,7 @@ fn parse_runtime_version(text: &str) -> Result<String> {
 }
 
 /// An RM client: the process's `/dev/nvidiactl` descriptor, the root client object
-/// allocated on it, and the exact ABI profile of the running driver release. Freeing the
+/// allocated on it, and the ABI profile of the running driver release. Freeing the
 /// root on drop releases every object the client still owns.
 pub struct Client {
     pub(crate) control: Arc<File>,
@@ -111,6 +170,8 @@ pub struct Client {
     pub version: String,
     pub(crate) compat: Compat,
     pub(crate) cpu_page_size: usize,
+    /// Whether a verified provisional profile should be saved to the in-process cache.
+    cache_verified_profile: bool,
     /// The client's entry in the list the exit handler frees ([`crate::exit`]).
     exit: crate::exit::Registration,
     /// Its live RM CPU mappings, shared with the exit handler, which unmaps them before it
@@ -121,13 +182,39 @@ impl Client {
     /// Open `/dev/nvidiactl`, pass RM's strict version check and allocate the root client.
     ///
     /// # Errors
-    /// The driver release has no exact ABI profile in this build, the version check fails
+    /// The driver release has no supported ABI profile, the version check fails
     /// (kernel module and userspace disagree), or opening or allocating fails.
     pub fn open() -> Result<Rc<Self>> {
+        let real_version = runtime_version()?;
+        let profile_version = match std::env::var("NV_RM_SIMULATE_DRIVER_VERSION") {
+            Ok(sim) if !sim.is_empty() => {
+                diag!(
+                    "NV_RM_SIMULATE_DRIVER_VERSION={sim}: resolving ABI profile as {sim} on host {real_version}"
+                );
+                sim
+            }
+            _ => real_version.clone(),
+        };
+        let compat = Compat::for_version(&profile_version)?;
+        Self::open_internal(real_version, compat, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_compat(
+        compat: Compat,
+        cache_verified_profile: bool,
+    ) -> Result<Rc<Self>> {
+        let real_version = runtime_version()?;
+        Self::open_internal(real_version, compat, cache_verified_profile)
+    }
+
+    fn open_internal(
+        version: String,
+        compat: Compat,
+        cache_verified_profile: bool,
+    ) -> Result<Rc<Self>> {
         let cpu_page_size =
             platform::validate_runtime().map_err(|e| Error::Io("validate CPU mapping ABI", e))?;
-        let version = runtime_version()?;
-        let compat = Compat::for_version(&version)?;
         compat.require_client_abi()?;
         if version.len() >= 64 {
             return Err(Error::Contract("driver version exceeds RM buffer".into()));
@@ -157,7 +244,7 @@ impl Client {
         exchange_wire(
             control.as_raw_fd(),
             0x2b,
-            compat,
+            &compat,
             "NVOS21_PARAMETERS",
             &mut alloc,
             "allocate RM client",
@@ -171,17 +258,18 @@ impl Client {
         let live_maps = Arc::new(LiveMaps::default());
         let exit_control = Arc::clone(&control);
         let exit_maps = Arc::clone(&live_maps);
+        let exit_compat = compat.clone();
         let exit = crate::exit::Registration::new(
             root,
             Box::new(move || {
-                unmap_at_exit(&exit_control, compat, &exit_maps);
-                free_object(&exit_control, compat, root, RmHandle::new(0), root)
+                unmap_at_exit(&exit_control, &exit_compat, &exit_maps);
+                free_object(&exit_control, &exit_compat, root, RmHandle::new(0), root)
             }),
         );
         let exit = match exit {
             Ok(exit) => exit,
             Err(error) => {
-                if let Err(free) = free_object(&control, compat, root, RmHandle::new(0), root) {
+                if let Err(free) = free_object(&control, &compat, root, RmHandle::new(0), root) {
                     diag!("RM client cleanup: {free}");
                 }
                 return Err(Error::Io("register RM exit teardown", error));
@@ -193,6 +281,7 @@ impl Client {
             version,
             compat,
             cpu_page_size,
+            cache_verified_profile,
             exit,
             live_maps,
         }))
@@ -247,7 +336,7 @@ impl Client {
         ControlPort {
             fd: self.control.as_raw_fd(),
             root: self.root,
-            compat: self.compat,
+            compat: self.compat.clone(),
         }
     }
     pub(crate) fn allocate<T: FromBytes + IntoBytes + Immutable>(
@@ -276,11 +365,58 @@ impl Client {
         exchange_wire(
             self.control.as_raw_fd(),
             0x2b,
-            self.compat,
+            &self.compat,
             "NVOS21_PARAMETERS",
             &mut call,
             "RM allocate",
         )?;
+        if call.status != 0
+            && self.compat.is_provisional()
+            && let Some(layout_name) = name
+        {
+            let base_size = parameters_wire.as_ref().map_or(0, crate::compat::Wire::len);
+            let mut accepted_wire = None;
+            let mut accepted_object = 0u32;
+            probe_tail_sizes(
+                &self.compat,
+                layout_name,
+                base_size,
+                call.status,
+                |candidate| {
+                    let mut wire =
+                        self.compat
+                            .pack_with_size(layout_name, parameters, candidate)?;
+                    let mut probe_call = abi::Alloc {
+                        root: self.root.get(),
+                        parent: parent.get(),
+                        class: class.get(),
+                        parameters: wire.address(),
+                        size: wire_size(wire.len())?,
+                        ..Default::default()
+                    };
+                    exchange_wire(
+                        self.control.as_raw_fd(),
+                        0x2b,
+                        &self.compat,
+                        "NVOS21_PARAMETERS",
+                        &mut probe_call,
+                        "RM allocate",
+                    )?;
+                    if probe_call.status == 0 {
+                        accepted_object = probe_call.object;
+                        accepted_wire = Some(wire);
+                    }
+                    Ok(probe_call.status)
+                },
+            )?;
+            if let Some(wire) = accepted_wire {
+                wire.unpack(parameters)?;
+            }
+            if accepted_object == 0 {
+                return Err(Error::Contract("RM returned zero allocation handle".into()));
+            }
+            return Ok(RmHandle::new(accepted_object));
+        }
         status("RM allocate", call.status)?;
         if let Some(wire) = parameters_wire {
             wire.unpack(parameters)?;
@@ -309,7 +445,7 @@ impl Client {
         exchange_wire(
             self.control.as_raw_fd(),
             0x2b,
-            self.compat,
+            &self.compat,
             "NVOS21_PARAMETERS",
             &mut call,
             "RM allocate",
@@ -326,7 +462,7 @@ impl Client {
         exchange_wire(
             self.control.as_raw_fd(),
             0x57,
-            self.compat,
+            &self.compat,
             "NVOS46_PARAMETERS",
             parameters,
             "map GPU VA",
@@ -340,7 +476,7 @@ impl Client {
         exchange_wire(
             self.control.as_raw_fd(),
             0x58,
-            self.compat,
+            &self.compat,
             "NVOS47_PARAMETERS",
             parameters,
             "unmap GPU VA",
@@ -351,7 +487,7 @@ impl Client {
     /// ([`LiveMaps::check_free`]).
     pub(crate) fn free(&self, parent: RmHandle, object: RmHandle) -> Result<()> {
         self.live_maps.check_free(self.root, object)?;
-        free_object(&self.control, self.compat, self.root, parent, object)
+        free_object(&self.control, &self.compat, self.root, parent, object)
     }
     /// Where RM placed `object` for a CPU mapping with NVOS33 `map_flags`
     /// (NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE, public ctrl0000client.h).
@@ -459,13 +595,31 @@ impl Client {
         // On an error the device drops here, freeing its RM objects.
         let placement = device.query_channel_placement()?;
         device.channel_placement.set(Some(placement));
+        if self.compat.is_provisional() {
+            let start = std::time::Instant::now();
+            crate::gpu::canary_check(&device).map_err(|error| {
+                Error::Contract(format!(
+                    "NVIDIA {}: provisional ABI GPU canary failed (base branch {}): {error}",
+                    self.compat.version(),
+                    self.compat.provisional_base_major().unwrap_or(0)
+                ))
+            })?;
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let tails = self.compat.probed_tail_sizes();
+            self.compat.mark_verified(self.cache_verified_profile)?;
+            diag!(
+                "NVIDIA {}: provisional ABI GPU canary passed in {elapsed_ms:.2} ms (base branch {}, probed tails: {tails:?})",
+                self.compat.version(),
+                self.compat.provisional_base_major().unwrap_or(0)
+            );
+        }
         Ok(device)
     }
 }
-/// Borrowed control descriptor + client handle + exact ABI profile. Copy/Send:
+/// Borrowed control descriptor + client handle + ABI profile. Send:
 /// it owns nothing, so its users must be joined/quiesced before the Client is
 /// dropped (Bridge teardown order). Each call packs its own wire buffers.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ControlPort {
     fd: RawFd,
     root: RmHandle,
@@ -512,7 +666,7 @@ impl ControlPort {
         exchange_wire(
             self.fd,
             0x2a,
-            self.compat,
+            &self.compat,
             "NVOS54_PARAMETERS",
             &mut call,
             "RM control",
@@ -538,11 +692,41 @@ impl ControlPort {
         exchange_wire(
             self.fd,
             0x2a,
-            self.compat,
+            &self.compat,
             "NVOS54_PARAMETERS",
             &mut call,
             "RM control",
         )?;
+        if call.status != 0 && self.compat.is_provisional() {
+            let base_size = parameters_wire.len();
+            let mut accepted_wire = None;
+            probe_tail_sizes(&self.compat, name, base_size, call.status, |candidate| {
+                let mut wire = self.compat.pack_with_size(name, parameters, candidate)?;
+                let mut probe_call = abi::Control {
+                    client: self.root.get(),
+                    object: object.get(),
+                    command,
+                    parameters: wire.address(),
+                    size: wire_size(wire.len())?,
+                    ..Default::default()
+                };
+                exchange_wire(
+                    self.fd,
+                    0x2a,
+                    &self.compat,
+                    "NVOS54_PARAMETERS",
+                    &mut probe_call,
+                    "RM control",
+                )?;
+                if probe_call.status == 0 {
+                    accepted_wire = Some(wire);
+                }
+                Ok(probe_call.status)
+            })?;
+            if let Some(wire) = accepted_wire {
+                return wire.unpack(parameters);
+            }
+        }
         status("RM control", call.status)?;
         parameters_wire.unpack(parameters)
     }
@@ -562,7 +746,7 @@ impl Drop for Client {
 /// The exit handler's half of [`LiveMaps`]: NVOS34 of every CPU mapping still live, before the
 /// client is freed. Unlike the NVIDIA driver's exit handler this leaves the VMAs mapped: their
 /// owners may still hold pointers into them, and they go with the process.
-fn unmap_at_exit(control: &File, compat: Compat, maps: &LiveMaps) {
+fn unmap_at_exit(control: &File, compat: &Compat, maps: &LiveMaps) {
     match maps.close() {
         Ok(live) => {
             for map in live {
@@ -581,7 +765,7 @@ fn unmap_at_exit(control: &File, compat: Compat, maps: &LiveMaps) {
     }
 }
 /// NV_ESC_RM_UNMAP_MEMORY (NVOS34, nvos.h) of one RM CPU mapping.
-fn rm_unmap(control: &File, compat: Compat, mut request: abi::UnmapMemory) -> Result<()> {
+fn rm_unmap(control: &File, compat: &Compat, mut request: abi::UnmapMemory) -> Result<()> {
     exchange_wire(
         control.as_raw_fd(),
         0x4f,
@@ -595,7 +779,7 @@ fn rm_unmap(control: &File, compat: Compat, mut request: abi::UnmapMemory) -> Re
 /// NV_ESC_RM_FREE of `object` under `parent` in client `root` (NVOS00, nvos.h).
 fn free_object(
     control: &File,
-    compat: Compat,
+    compat: &Compat,
     root: RmHandle,
     parent: RmHandle,
     object: RmHandle,
@@ -637,6 +821,19 @@ pub struct Device {
     channel_placement: Cell<Option<channel_buffer::Placement>>,
 }
 impl Device {
+    /// Human-readable GPU model name from `/proc/driver/nvidia/gpus/*/information`
+    /// matched by PCI BDF (or device minor), falling back to `"NVIDIA GPU (0x<devid>)"`
+    /// when `/proc` is unavailable or lacks a `Model:` line.
+    pub(crate) fn gpu_name(&self) -> String {
+        read_gpu_model_from_proc(&self.card)
+            .unwrap_or_else(|| fallback_gpu_name(self.card.pci.device))
+    }
+
+    /// NUL-terminated 64-byte UTF-8 GPU model name for the C ABI structs.
+    pub(crate) fn gpu_name_bytes(&self) -> [u8; 64] {
+        encode_gpu_name_bytes(&self.gpu_name())
+    }
+
     pub(crate) fn cpu_mapping_failed(&self) -> bool {
         self.cpu_map_failed.get()
     }
@@ -1736,7 +1933,7 @@ impl Memory {
             exchange_wire(
                 device.client.control.as_raw_fd(),
                 0x4e,
-                device.client.compat,
+                &device.client.compat,
                 "nv_ioctl_nvos33_parameters_with_fd",
                 &mut request,
                 "RM map memory",
@@ -2035,7 +2232,7 @@ impl CpuMappingLease {
                 CpuCleanupStage::Rm => {
                     let client = &resources.memory.device.client;
                     client.live_maps.unmap(resources.live, |unmap| {
-                        rm_unmap(&client.control, client.compat, *unmap)
+                        rm_unmap(&client.control, &client.compat, *unmap)
                     })
                 }
             })?;
@@ -2357,6 +2554,96 @@ pub(crate) fn card_bdf(card: &abi::Card) -> [u32; 4] {
 }
 pub(crate) fn bdf_string(p: [u32; 4]) -> String {
     format!("{:04x}:{:02x}:{:02x}.{:x}", p[0], p[1], p[2], p[3])
+}
+
+fn fallback_gpu_name(device_id: u16) -> String {
+    format!("NVIDIA GPU (0x{device_id:04x})")
+}
+
+/// Encode `name` into a 64-byte NUL-terminated buffer without splitting a
+/// multi-byte UTF-8 code point.
+fn encode_gpu_name_bytes(name: &str) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let mut end = name.len().min(63);
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    out[..end].copy_from_slice(&name.as_bytes()[..end]);
+    out
+}
+
+/// Parse a PCI BDF such as `0000:01:00.0` or `00000000:01:00.0`.
+fn parse_pci_bdf(text: &str) -> Option<[u32; 4]> {
+    let trimmed = text.trim();
+    let (dom, rest) = trimmed.split_once(':')?;
+    let (bus, rest) = rest.split_once(':')?;
+    let (slot, func) = rest.split_once('.')?;
+    Some([
+        u32::from_str_radix(dom, 16).ok()?,
+        u32::from_str_radix(bus, 16).ok()?,
+        u32::from_str_radix(slot, 16).ok()?,
+        u32::from_str_radix(func, 16).ok()?,
+    ])
+}
+
+/// Parse `(model, bus_location, device_minor)` from a `/proc/driver/nvidia/gpus/*/information` file.
+fn parse_proc_gpu_information(text: &str) -> (Option<&str>, Option<[u32; 4]>, Option<u32>) {
+    let mut model = None;
+    let mut bdf = None;
+    let mut minor = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Model:") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                model = Some(trimmed);
+            }
+        } else if let Some(rest) = line.strip_prefix("Bus Location:") {
+            bdf = parse_pci_bdf(rest);
+        } else if let Some(rest) = line.strip_prefix("Device Minor:") {
+            minor = rest.trim().parse::<u32>().ok();
+        }
+    }
+    (model, bdf, minor)
+}
+
+/// Read the GPU `Model:` line from `/proc/driver/nvidia/gpus/*/information`,
+/// trying the direct BDF directory first and falling back to scanning all
+/// entries by normalized `Bus Location:` or `Device Minor:`.
+fn read_gpu_model_from_proc(card: &abi::Card) -> Option<String> {
+    read_gpu_model_under(std::path::Path::new("/proc/driver/nvidia/gpus"), card)
+}
+
+fn read_gpu_model_under(gpus_dir: &std::path::Path, card: &abi::Card) -> Option<String> {
+    let want_bdf = card_bdf(card);
+    let direct = gpus_dir.join(bdf_string(want_bdf)).join("information");
+    if let Ok(text) = std::fs::read_to_string(&direct) {
+        let (model, bdf, minor) = parse_proc_gpu_information(&text);
+        if bdf.is_none_or(|b| b == want_bdf)
+            && minor.is_none_or(|m| m == card.minor)
+            && let Some(model) = model
+        {
+            return Some(model.to_owned());
+        }
+    }
+    let entries = std::fs::read_dir(gpus_dir).ok()?;
+    let mut minor_fallback = None;
+    for entry in entries.flatten() {
+        let info_path = entry.path().join("information");
+        let Ok(text) = std::fs::read_to_string(&info_path) else {
+            continue;
+        };
+        let (model, bdf, minor) = parse_proc_gpu_information(&text);
+        let Some(model) = model else {
+            continue;
+        };
+        if bdf == Some(want_bdf) {
+            return Some(model.to_owned());
+        }
+        if bdf.is_none() && minor == Some(card.minor) && minor_fallback.is_none() {
+            minor_fallback = Some(model.to_owned());
+        }
+    }
+    minor_fallback
 }
 
 /// Selection policy of [`Client::select_card`], with the per-GPU node probe
@@ -2783,9 +3070,9 @@ mod budget_tests {
             live.unmap.linear_address,
             u64_from_usize(map.pointer.as_ptr().addr())
         );
-        rm_unmap(&client.control, client.compat, live.unmap).unwrap();
+        rm_unmap(&client.control, &client.compat, live.unmap).unwrap();
         assert!(
-            rm_unmap(&client.control, client.compat, live.unmap).is_err(),
+            rm_unmap(&client.control, &client.compat, live.unmap).is_err(),
             "RM released the mapping"
         );
         map.try_unmap().unwrap();
@@ -3229,5 +3516,299 @@ mod sysmem_cache_tests {
             "data sysmem GPU_CACHEABLE mismatch (supported={supported}): {data_attr2:#x}"
         );
         let _data_map = data.map().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod profile_rework_tests {
+    use super::*;
+
+    #[test]
+    fn proc_gpu_name_parsing_and_fallback() {
+        let sample = "\
+Model: \t\t NVIDIA GeForce RTX 5090
+IRQ:   \t\t 158
+Bus Location: \t 0000:01:00.0
+Device Minor: \t 0
+";
+        let (model, bdf, minor) = parse_proc_gpu_information(sample);
+        assert_eq!(model, Some("NVIDIA GeForce RTX 5090"));
+        assert_eq!(bdf, Some([0, 1, 0, 0]));
+        assert_eq!(minor, Some(0));
+
+        // 8-digit PCI domain and uppercase hex normalize to the same BDF.
+        let sample8 = "Model: NVIDIA RTX A6000\nBus Location: 00000000:0A:1B.2\nDevice Minor: 3\n";
+        let (model, bdf, minor) = parse_proc_gpu_information(sample8);
+        assert_eq!(model, Some("NVIDIA RTX A6000"));
+        assert_eq!(bdf, Some([0, 0x0a, 0x1b, 2]));
+        assert_eq!(minor, Some(3));
+
+        // Empty or missing Model returns None so callers use the clean fallback.
+        let no_model = "Model:    \nBus Location: 0000:01:00.0\n";
+        assert_eq!(parse_proc_gpu_information(no_model).0, None);
+        assert_eq!(fallback_gpu_name(0x2b85), "NVIDIA GPU (0x2b85)");
+
+        // Truncation to 64 bytes is always NUL-terminated and UTF-8 safe.
+        let long = "A".repeat(80);
+        let bytes = encode_gpu_name_bytes(&long);
+        assert_eq!(bytes[63], 0);
+        assert_eq!(&bytes[..63], "A".repeat(63).as_bytes());
+        // Multi-byte char crossing byte 63 is dropped cleanly rather than split.
+        let utf8 = format!("{}é", "x".repeat(62));
+        let bytes = encode_gpu_name_bytes(&utf8);
+        assert_eq!(bytes[62], 0);
+        assert_eq!(bytes[63], 0);
+        assert_eq!(std::str::from_utf8(&bytes[..62]).unwrap(), "x".repeat(62));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "creates temporary files on host filesystem")]
+    fn proc_gpu_name_reads_direct_and_scanned_bdf_directories() {
+        let dir = std::env::temp_dir().join(format!(
+            "nvrm_proc_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let d0 = dir.join("0000:01:00.0");
+        let d1 = dir.join("00000000:0a:00.0");
+        std::fs::create_dir_all(&d0).unwrap();
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::write(
+            d0.join("information"),
+            "Model:\tNVIDIA GeForce RTX 5090\nBus Location:\t0000:01:00.0\nDevice Minor:\t0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d1.join("information"),
+            "Model:\tNVIDIA RTX 4090\nBus Location:\t00000000:0a:00.0\nDevice Minor:\t1\n",
+        )
+        .unwrap();
+
+        let mut c0 = abi::Card::default();
+        c0.pci.bus = 0x01;
+        c0.minor = 0;
+        assert_eq!(
+            read_gpu_model_under(&dir, &c0).as_deref(),
+            Some("NVIDIA GeForce RTX 5090")
+        );
+
+        let mut c1 = abi::Card::default();
+        c1.pci.bus = 0x0a;
+        c1.minor = 1;
+        assert_eq!(
+            read_gpu_model_under(&dir, &c1).as_deref(),
+            Some("NVIDIA RTX 4090")
+        );
+
+        let mut missing = abi::Card::default();
+        missing.pci.bus = 0x7f;
+        missing.minor = 9;
+        assert_eq!(read_gpu_model_under(&dir, &missing), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tail_probe_recovers_allowlisted_structs_and_refuses_mid_struct_changes() {
+        let provisional = Compat::provisional_for_test("625.00.01", "615.71.09");
+        let mut tried = Vec::new();
+        let accepted = probe_tail_sizes(
+            &provisional,
+            "NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS",
+            28,
+            0x3a,
+            |sz| {
+                tried.push(sz);
+                Ok(if sz == 36 { 0 } else { 0x3a })
+            },
+        )
+        .unwrap();
+        assert_eq!(accepted, 36);
+        assert_eq!(tried, vec![32, 36]);
+        assert_eq!(
+            provisional
+                .layout_size("NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS")
+                .unwrap(),
+            36
+        );
+
+        // Non-tail-probeable struct (e.g. GPFIFO) never calls attempt and names version + struct.
+        let err = probe_tail_sizes(
+            &provisional,
+            "NV_CHANNELGPFIFO_ALLOCATION_PARAMETERS",
+            368,
+            0x3a,
+            |_| panic!("non-tail-probeable struct must never be probed"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("625.00.01") && err.contains("NV_CHANNELGPFIFO_ALLOCATION_PARAMETERS"),
+            "{err}"
+        );
+
+        // Non-size RM error (e.g. 0x56 NOT_SUPPORTED) stops immediately without probing.
+        let err = probe_tail_sizes(
+            &provisional,
+            "NV_CTXSHARE_ALLOCATION_PARAMETERS",
+            12,
+            0x56,
+            |_| panic!("non-size RM status must not probe"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("0x56"), "{err}");
+
+        // Exhausting all bounded deltas fails loudly naming version and struct.
+        let mut exhausted = Vec::new();
+        let err = probe_tail_sizes(
+            &provisional,
+            "NV_VASPACE_ALLOCATION_PARAMETERS",
+            64,
+            0x1f,
+            |sz| {
+                exhausted.push(sz);
+                Ok(0x3a)
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(exhausted, vec![68, 72, 76, 80, 88, 96]);
+        assert!(
+            err.contains("625.00.01") && err.contains("NV_VASPACE_ALLOCATION_PARAMETERS"),
+            "{err}"
+        );
+
+        // Non-provisional profile never probes.
+        let known = Compat::for_version("620.85.02").unwrap();
+        assert!(
+            probe_tail_sizes(
+                &known,
+                "NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS",
+                32,
+                0x3a,
+                |_| panic!("known profile must not probe"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "needs an accessible NVIDIA GPU"]
+    fn live_gpu_name_reads_proc_without_get_name_string() {
+        let client = Client::open().unwrap();
+        let card = client.select_card(None).unwrap();
+        let device = client.device(card).unwrap();
+        let name = device.gpu_name();
+        assert!(!name.is_empty(), "GPU name must not be empty");
+        assert!(
+            name.contains("NVIDIA"),
+            "expected NVIDIA model name from /proc, got {name:?}"
+        );
+        // Verify GET_NAME_STRING control is no longer in compat.
+        assert!(client.compat.control_layout(0x20800110).is_err());
+        eprintln!(
+            "live GPU name from /proc: {name:?} (driver {}, resolved profile {})",
+            client.version,
+            client.compat.version()
+        );
+    }
+
+    #[test]
+    #[ignore = "needs an accessible NVIDIA GPU"]
+    fn live_unknown_newer_major_canary_and_cache_on_selected_nvidia() {
+        Compat::clear_verified_cache_for_test();
+        let compat = Compat::for_version("625.00.01").unwrap();
+        assert!(compat.is_provisional());
+
+        let t0 = std::time::Instant::now();
+        let client = Client::open_with_compat(compat, true).unwrap();
+        let card = client.select_card(None).unwrap();
+        let device = client.device(card).unwrap();
+        let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(!client.compat.is_provisional());
+        drop(device);
+        drop(client);
+
+        // Second lookup hits the in-process verified cache and skips the canary.
+        let cached = Compat::for_version("625.00.01").unwrap();
+        assert!(!cached.is_provisional());
+        let t1 = std::time::Instant::now();
+        let client2 = Client::open_with_compat(cached, true).unwrap();
+        let _device2 = client2.device(card).unwrap();
+        let second_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "simulated 625.00.01 canary: first open {first_ms:.2} ms, cached open {second_ms:.2} ms"
+        );
+        Compat::clear_verified_cache_for_test();
+    }
+
+    #[test]
+    #[ignore = "needs an accessible NVIDIA GPU on 620+ RM where CHANNEL_GROUP=32B and CTXSHARE=16B"]
+    fn live_shrunk_tail_probe_recovers_channel_group_and_ctxshare() {
+        // Start provisionally from 615.71.09 (CHANNEL_GROUP=28B, CTXSHARE=12B)
+        // against live 620+ RM (CHANNEL_GROUP=32B, CTXSHARE=16B): both are -4B
+        // tail-append structs and must recover via +4 tail probing and pass the canary.
+        let compat = Compat::provisional_for_test("625.00.01", "615.71.09");
+        assert_eq!(
+            compat
+                .layout_size("NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS")
+                .unwrap(),
+            28
+        );
+        assert_eq!(
+            compat
+                .layout_size("NV_CTXSHARE_ALLOCATION_PARAMETERS")
+                .unwrap(),
+            12
+        );
+        let t0 = std::time::Instant::now();
+        let client = Client::open_with_compat(compat, false).unwrap();
+        let card = client.select_card(None).unwrap();
+        let device = client.device(card).unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(!client.compat.is_provisional());
+        assert_eq!(
+            client
+                .compat
+                .layout_size("NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS")
+                .unwrap(),
+            32
+        );
+        assert_eq!(
+            client
+                .compat
+                .layout_size("NV_CTXSHARE_ALLOCATION_PARAMETERS")
+                .unwrap(),
+            16
+        );
+        eprintln!(
+            "shrunk-tail 615->620 probe + canary passed in {elapsed_ms:.2} ms: {:?}",
+            client.compat.probed_tail_sizes()
+        );
+        drop(device);
+    }
+
+    #[test]
+    #[ignore = "needs an accessible NVIDIA GPU on 610+ RM where GPFIFO=376B"]
+    fn live_mid_struct_insert_refuses_loudly_without_tail_probe() {
+        // Start provisionally from 595.112.13 (NV_CHANNELGPFIFO=368B, pre-hHandleVASpace)
+        // against live 610+ RM (376B): GPFIFO is NOT tail-probeable, so the canary
+        // must fail loudly naming the simulated version and GPFIFO struct.
+        let compat = Compat::provisional_for_test("625.00.01", "595.112.13");
+        let client = Client::open_with_compat(compat, false).unwrap();
+        let card = client.select_card(None).unwrap();
+        let err = match client.device(card) {
+            Ok(_) => panic!("mid-struct GPFIFO mismatch must refuse loudly"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            err.contains("625.00.01") && err.contains("NV_CHANNELGPFIFO_ALLOCATION_PARAMETERS"),
+            "expected version + struct name in error, got: {err}"
+        );
+        eprintln!("mid-struct refusal verified: {err}");
     }
 }

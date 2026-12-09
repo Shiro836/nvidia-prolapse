@@ -355,7 +355,7 @@ pub(crate) fn extend_payload(low: u32, maximum: u64) -> Result<u64> {
     }
     Ok(value)
 }
-pub(crate) fn validate_compat(compat: crate::compat::Compat) -> Result<()> {
+pub(crate) fn validate_compat(compat: &crate::compat::Compat) -> Result<()> {
     // Freeze all fixed DRM/private payload contracts before creating RM
     // state. Missing legacy fence support is a named research gate.
     for name in [
@@ -378,7 +378,7 @@ pub(crate) fn validate_compat(compat: crate::compat::Compat) -> Result<()> {
 
 impl NativeFenceSurface {
     fn allocate(device: &Rc<Device>, space: &AddressSpace) -> Result<Self> {
-        validate_compat(device.client.compat)?;
+        validate_compat(&device.client.compat)?;
         let mut layout = Layout::default();
         device
             .client
@@ -924,10 +924,10 @@ mod tests {
     #[test]
     fn live_fence_contracts_pack_offline() {
         for c in crate::compat::releases_under_test() {
-            if validate_compat(c).is_err() {
+            if validate_compat(&c).is_err() {
                 continue;
             }
-            validate_compat(c).unwrap();
+            validate_compat(&c).unwrap();
             for (name, value) in [
                 ("LAYOUT_CAPS_MONITORED_FENCE_SUPPORTED", 1),
                 ("LAYOUT_CAPS_64BIT_SEMAPHORES_SUPPORTED", 2),

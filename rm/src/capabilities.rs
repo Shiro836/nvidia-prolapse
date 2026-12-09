@@ -55,7 +55,7 @@ pub(crate) const COPY_CLASSES: &[u32] = &[
 /// Kepler+ normally has one partner. Validate per-engine class membership so
 /// reused CE class IDs cannot silently select an unrelated engine.
 pub(crate) fn copy_engine_parameters(
-    compat: crate::compat::Compat,
+    compat: &crate::compat::Compat,
     class: u32,
     partners: &abi::EnginePartners,
     mut supports_class: impl FnMut(u32) -> Result<bool>,
@@ -220,16 +220,17 @@ mod tests {
     #[test]
     fn copy_parameters_use_discovered_partner_and_exact_class() {
         for version in [
-            "515.43.04",
+            "535.43.02",
             "535.309.01",
             "550.54.14",
             "580.178.04",
             "615.71.09",
+            "620.85.02",
         ] {
             let compat = crate::compat::Compat::for_version(version).unwrap();
             for class in COPY_CLASSES {
                 let mut queries = Vec::new();
-                let p = copy_engine_parameters(compat, *class, &partners(&[1, 11]), |e| {
+                let p = copy_engine_parameters(&compat, *class, &partners(&[1, 11]), |e| {
                     queries.push(e);
                     Ok(true)
                 })
@@ -246,12 +247,12 @@ mod tests {
         let compat = crate::compat::Compat::for_version("580.178.04").unwrap();
         for values in [&[][..], &[1], &[0xdead], &[9, 10], &[9, 9]] {
             assert!(
-                copy_engine_parameters(compat, 0xb0b5, &partners(values), |_| Ok(true)).is_err()
+                copy_engine_parameters(&compat, 0xb0b5, &partners(values), |_| Ok(true)).is_err()
             );
         }
-        assert!(copy_engine_parameters(compat, 0xc0b5, &partners(&[9]), |_| Ok(false)).is_err());
+        assert!(copy_engine_parameters(&compat, 0xc0b5, &partners(&[9]), |_| Ok(false)).is_err());
         assert!(
-            copy_engine_parameters(compat, 0xffffb5, &partners(&[9]), |_| panic!(
+            copy_engine_parameters(&compat, 0xffffb5, &partners(&[9]), |_| panic!(
                 "unknown class queried"
             ))
             .is_err()
@@ -259,13 +260,13 @@ mod tests {
         let mut oversized = partners(&[9]);
         oversized.count = 33;
         assert!(
-            copy_engine_parameters(compat, 0xb0b5, &oversized, |_| panic!(
+            copy_engine_parameters(&compat, 0xb0b5, &oversized, |_| panic!(
                 "oversized report queried"
             ))
             .is_err()
         );
         assert!(
-            copy_engine_parameters(compat, 0xb0b5, &partners(&[9]), |_| Err(Error::Contract(
+            copy_engine_parameters(&compat, 0xb0b5, &partners(&[9]), |_| Err(Error::Contract(
                 "class query failed".into()
             )))
             .is_err()
@@ -273,7 +274,7 @@ mod tests {
         // Multiple returned partners are okay only when exactly one advertises
         // our selected class. Never choose the first matching ordinal blindly.
         let p =
-            copy_engine_parameters(compat, 0xc0b5, &partners(&[9, 10]), |e| Ok(e == 10)).unwrap();
+            copy_engine_parameters(&compat, 0xc0b5, &partners(&[9, 10]), |e| Ok(e == 10)).unwrap();
         assert_eq!(p.engine_type, 10);
     }
     #[test]
@@ -282,24 +283,18 @@ mod tests {
         let new = crate::compat::Compat::for_version("580.178.04").unwrap();
         // Public535 has COPY0..9 only; public580 COPY10 is0x34 (not0x13).
         assert!(
-            copy_engine_parameters(old, 0xc6b5, &partners(&[0x34]), |_| panic!(
+            copy_engine_parameters(&old, 0xc6b5, &partners(&[0x34]), |_| panic!(
                 "unmeasured ordinal queried"
             ))
             .is_err()
         );
         assert_eq!(
-            copy_engine_parameters(new, 0xc6b5, &partners(&[0x34]), |_| Ok(true))
+            copy_engine_parameters(&new, 0xc6b5, &partners(&[0x34]), |_| Ok(true))
                 .unwrap()
                 .engine_type,
             0x34
         );
-        let unmeasured = crate::compat::Compat::for_version("390.116").unwrap();
-        assert!(
-            copy_engine_parameters(unmeasured, 0xb0b5, &partners(&[9]), |_| panic!(
-                "unmeasured profile queried"
-            ))
-            .is_err()
-        );
+        assert!(crate::compat::Compat::for_version("390.116").is_err());
     }
     #[test]
     fn blackwell_transition_isa_is_sm120() {

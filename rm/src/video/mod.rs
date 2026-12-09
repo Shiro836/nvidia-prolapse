@@ -96,16 +96,7 @@ impl VideoDevice {
             .map(|c| c.0)
             .find(|c| classes.contains(c))
             .unwrap_or(0);
-        let mut raw = [0u32; 17];
-        // NV2080_CTRL_CMD_GPU_GET_NAME_STRING (ASCII flavour), as device.rs query_info.
-        device
-            .client
-            .control(device.subdevice, 0x20800110, &mut raw)?;
-        let mut name = [0u8; 64];
-        for (i, w) in raw[1..].iter().enumerate() {
-            name[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        name[63] = 0;
+        let name = device.gpu_name_bytes();
         let card_device = device.card.pci.device;
         let mut arch = [0u32; 4];
         // NV2080_CTRL_CMD_MC_GET_ARCH_INFO: architecture | implementation.

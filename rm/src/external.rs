@@ -163,10 +163,10 @@ impl Drop for Gem<'_> {
 /// Base native-memory sharing contract. Foreign GEM import has an additional
 /// per-release exporter/identify gate below. Validate before advertising PRIME.
 pub(crate) fn validate(device: &Device) -> Result<()> {
-    validate_compat(device.client.compat)
+    validate_compat(&device.client.compat)
 }
 
-pub(crate) fn validate_compat(abi: crate::compat::Compat) -> Result<()> {
+pub(crate) fn validate_compat(abi: &crate::compat::Compat) -> Result<()> {
     for name in [
         "drm_nvidia_gem_import_nvkms_memory_params",
         "drm_nvidia_gem_export_nvkms_memory_params",
@@ -275,7 +275,7 @@ pub(crate) fn import(
         file: &drm,
         handle: prime.handle,
     };
-    let abi = device.client.compat;
+    let abi = &device.client.compat;
     let export_command = if abi.supports_identify_object() {
         abi.require_same_layout("drm_nvidia_gem_identify_object_params")?;
         let mut identity = Identify {
@@ -672,7 +672,7 @@ mod tests {
             if c.require_client_abi().is_err() {
                 continue;
             }
-            validate_compat(c).unwrap();
+            validate_compat(&c).unwrap();
             let mut export = ExportObject {
                 object: RmObject {
                     kind: 1,

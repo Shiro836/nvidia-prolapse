@@ -254,7 +254,7 @@ const C_KIND_OVERRIDE: u32 = 0x80000;
 #[test]
 fn public_header_typed_va_and_direct_kind_contracts() {
     for (version, typed_kind) in [
-        ("390.116", true),
+        ("535.309.01", true),
         ("545.29.06", true),
         ("550.54.14", true),
         ("580.65.06", false),
@@ -263,7 +263,7 @@ fn public_header_typed_va_and_direct_kind_contracts() {
         let compat = crate::compat::Compat::for_version(version).unwrap();
         for kind in [None, Some(0), Some(1), Some(0x7b), Some(255)] {
             for address in [None, Some(0), Some(0x12345000), Some((1u64 << 40) - 8192)] {
-                let plan = super::mapping_plan(compat, 4096, 8192, 16384, address, kind).unwrap();
+                let plan = super::mapping_plan(&compat, 4096, 8192, 16384, address, kind).unwrap();
                 let fixed = address.is_some();
                 let typed = typed_kind && kind.is_some();
                 assert_eq!(

@@ -1947,8 +1947,6 @@ fn query_info(d: &Device) -> Result<Info> {
     crate::external::validate(d)?;
     let mut arch = [0u32; 4];
     d.client.control(d.subdevice, 0x20801701, &mut arch)?;
-    let mut name = [0u32; 17];
-    d.client.control(d.subdevice, 0x20800110, &mut name)?;
     let mut gr = [[0xcu32, 0], [0xd, 0], [0x20, 0], [0x7, 0], [0x9, 0]];
     let mut query = abi::GrInfo {
         count: u32::try_from(gr.len()).expect("a five-entry GR info query"),
@@ -1993,10 +1991,7 @@ fn query_info(d: &Device) -> Result<Info> {
     let mut fb = [0x7u32, 0];
     let mut fbq = [1u64, u64_from_usize(fb.as_mut_ptr().expose_provenance())];
     d.client.control(d.subdevice, 0x20801301, &mut fbq)?;
-    let mut text = [0; 64];
-    for (i, w) in name[1..].iter().enumerate() {
-        text[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
-    }
+    let text = d.gpu_name_bytes();
     let (zcull, zcull_ctxsw_size, zcull_ctxsw_align, has_zcull_info) = match query_zcull(d) {
         Ok((info, ctxsw)) => (info, ctxsw.size, ctxsw.alignment, 1),
         Err(e) => {

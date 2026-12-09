@@ -44,7 +44,7 @@ pub fn semaphore_layout(device: &Device) -> Result<SemaphoreLayout> {
 /// Every exact release compiled into this backend with its static predicates.
 pub struct VersionFacts {
     /// The driver release, as `/proc/driver/nvidia/version` names it.
-    pub version: &'static str,
+    pub version: String,
     /// Whether the backend opens a client on it, or why not.
     pub client_abi: std::result::Result<(), String>,
     /// Whether semaphore-surface fences are usable, or why not.
@@ -61,9 +61,9 @@ pub struct VersionFacts {
 
 fn facts(compat: Compat) -> VersionFacts {
     VersionFacts {
-        version: compat.version(),
+        version: compat.version().to_owned(),
         client_abi: compat.require_client_abi().map_err(|e| e.to_string()),
-        semsurf_fences: crate::fences::validate_compat(compat).map_err(|e| e.to_string()),
+        semsurf_fences: crate::fences::validate_compat(&compat).map_err(|e| e.to_string()),
         semsurf_bind: compat.supports_semsurf_bind(),
         kind_override: compat.supports_kind_override(),
         external_memory: compat.supports_external_memory(),

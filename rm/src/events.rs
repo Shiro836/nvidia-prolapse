@@ -87,7 +87,7 @@ impl Lifecycle {
     }
 }
 
-fn validate_compat(compat: Compat) -> Result<()> {
+fn validate_compat(compat: &Compat) -> Result<()> {
     for name in ["nv_ioctl_alloc_os_event_t", "nv_ioctl_free_os_event_t"] {
         compat.require_same_layout(name)?;
     }
@@ -128,7 +128,7 @@ fn notify_index(instance: u32, index: u32, nonstall: bool) -> Result<u32> {
     Ok(DATALESS | SUBDEVICE | (instance << 16) | index | if nonstall { NONSTALL } else { 0 })
 }
 
-fn rc_index(compat: Compat, class: u32) -> Result<u32> {
+fn rc_index(compat: &Compat, class: u32) -> Result<u32> {
     let constant = match class {
         0xa06f => "NVA06F_NOTIFIERS_RC",
         0xa16f => "NVA16F_NOTIFIERS_RC",
@@ -200,7 +200,7 @@ impl RmEvents {
         if let Some(source) = device.events.borrow().upgrade() {
             return Ok(Self { source });
         }
-        validate_compat(device.client.compat)?;
+        validate_compat(&device.client.compat)?;
         let index = notify_index(device.subdevice_instance, HOST, true)?;
         // std::fs opens CLOEXEC without O_NONBLOCK. Public nvidia_poll only
         // installs its waitqueue when O_NONBLOCK is clear. Register a fresh GPU
@@ -259,7 +259,7 @@ impl RmEvents {
             .resources
             .as_ref()
             .expect("an event source holds its resources until it is dropped");
-        let index = rc_index(r.device.client.compat, channel_class)?;
+        let index = rc_index(&r.device.client.compat, channel_class)?;
         let index = notify_index(r.device.subdevice_instance, index, false)?;
         let handle = listener(&r.device, channel, r.error_fd.as_raw_fd(), index)?;
         Ok(ChannelEvents {
@@ -362,7 +362,7 @@ impl Drop for HostListener {
 
 /// Copy/Send broadcast of the public HOST FIFO event (hEvent 0) used after a
 /// shared opaque payload changes. Valid while the owning Bridge is open.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct TriggerPort {
     port: rm::ControlPort,
     subdevice: RmHandle,
@@ -508,10 +508,10 @@ mod tests {
     fn exact_event_abi_does_not_require_semaphore_surfaces() {
         for version in ["535.309.01", "550.163.01", "580.178.04", "615.71.09"] {
             let compat = Compat::for_version(version).unwrap();
-            validate_compat(compat).unwrap();
-            assert_eq!(rc_index(compat, 0xa06f).unwrap(), 0);
-            assert!(rc_index(compat, 0xdead006f).is_err());
-            assert!(rc_index(compat, 0xc76f).is_err());
+            validate_compat(&compat).unwrap();
+            assert_eq!(rc_index(&compat, 0xa06f).unwrap(), 0);
+            assert!(rc_index(&compat, 0xdead006f).is_err());
+            assert!(rc_index(&compat, 0xc76f).is_err());
         }
     }
 
