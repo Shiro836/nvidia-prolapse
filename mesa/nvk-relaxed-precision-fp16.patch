@@ -1,18 +1,20 @@
 nvk, nak: lower SPIR-V RelaxedPrecision to packed FP16 with island cost model and NVK_TURBO_FP16
 
 Enable spirv_to_nir mediump_16bit_alu and nir_lower_mediump_vars on SM75+
-(Turing..Blackwell), vectorize nir_op_f2fmp alongside f2f16 for SM86+ F2FP,
-and add nir_opt_phi_precision in nak_optimize_nir().
+(Turing..Blackwell) and add nir_opt_phi_precision in nak_optimize_nir().
+Keep f2fmp scalar during nak_optimize_nir() so nir_opt_algebraic cancels
+f2fmp(f2f32(x)) across chains, then run a late nir_opt_vectorize pass after
+nir_opt_algebraic_late converts remaining boundary f2fmp to f2f16 so SM86+
+emits packed F2FP.
 
-Add nak_nir_opt_fp16_islands() before nir_lower_bit_size and
-nir_opt_algebraic_late to keep packed f16vec2 (H*2) islands when the saved
-ALU instructions outweigh entry/exit conversion and packing overhead
-(f2fp/f2f/prmt) while promoting unprofitable scalar or conversion-bound
-mediump islands back to FP32. Explicit Float16 operations (f2f16, 16-bit
-memory/IO, exact ops) pin their connected component and are never promoted.
+Add loop-depth-weighted nak_nir_opt_fp16_islands() before
+nir_opt_algebraic_late to keep packed f16vec2 (H*2) islands when ALU savings
+exceed f2fp/f2f/prmt conversion overhead and promote unprofitable scalar or
+conversion-bound mediump islands back to FP32 without touching explicit
+Float16 operations.
 
 Add opt-in NVK_TURBO_FP16=1 (hashed into compiler flags) for aggressive
-fragment-only FP16 promotion while preserving FP32 for gl_FragCoord, depth
+fragment shading FP16 promotion while preserving FP32 for gl_FragCoord, depth
 export, texture coordinates/LOD/bias, derivatives, SSBO/global/image stores,
 and float-to-int conversions.
 
@@ -30,7 +32,7 @@ index 332967b..26227a9 100644
  
  struct nak_sample_location {
 diff --git a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
-index c07d556..1f4d944 100644
+index c07d556..834e95d 100644
 --- a/src/nouveau/compiler/nak_nir.c
 +++ b/src/nouveau/compiler/nak_nir.c
 @@ -5,6 +5,7 @@
@@ -41,15 +43,7 @@ index c07d556..1f4d944 100644
  #include "nir_control_flow.h"
  #include "nir_xfb_info.h"
  
-@@ -108,6 +109,7 @@ vectorize_filter_cb(const nir_instr *instr, const void *data)
-                              : alu->def.bit_size;
- 
-    switch (alu->op) {
-+   case nir_op_f2fmp:
-    case nir_op_f2f16:
-    case nir_op_f2f16_rtne:
-    case nir_op_f2f16_rtz:
-@@ -211,6 +213,7 @@ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
+@@ -211,6 +212,7 @@ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
                                &peephole_select_options);
        LOOP_OPT(nir, nir_opt_intrinsics);
        LOOP_OPT(nir, nir_opt_idiv_const, 32);
@@ -57,7 +51,7 @@ index c07d556..1f4d944 100644
        LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_algebraic);
        LOOP_OPT(nir, nir_lower_constant_convert_alu_types);
        LOOP_OPT(nir, nir_opt_constant_folding);
-@@ -1220,6 +1223,792 @@ nak_link_shaders(nir_shader **shaders, uint32_t shader_count,
+@@ -1220,6 +1222,828 @@ nak_link_shaders(nir_shader **shaders, uint32_t shader_count,
                           nak_optimize_nir_cb, (void *)nak);
  }
  
@@ -153,9 +147,11 @@ index c07d556..1f4d944 100644
 +                  nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
 +                  nir_variable *var = deref ? nir_deref_instr_get_variable(deref) : NULL;
 +                  if (var == NULL ||
-+                      var->data.mode != nir_var_shader_out ||
-+                      var->data.location == FRAG_RESULT_DEPTH ||
-+                      var->data.location == FRAG_RESULT_STENCIL) {
++                      (var->data.mode != nir_var_shader_out &&
++                       var->data.mode != nir_var_function_temp) ||
++                      (var->data.mode == nir_var_shader_out &&
++                       (var->data.location == FRAG_RESULT_DEPTH ||
++                        var->data.location == FRAG_RESULT_STENCIL))) {
 +                     mark_fp32_required_recursive(intr->src[1].ssa,
 +                                                  fp32_required, 0);
 +                  }
@@ -221,6 +217,24 @@ index c07d556..1f4d944 100644
 +      nir_builder b = nir_builder_create(impl);
 +      nir_foreach_block(block, impl) {
 +         nir_foreach_instr_safe(instr, block) {
++            if (instr->type == nir_instr_type_intrinsic) {
++               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               if (intr->intrinsic == nir_intrinsic_load_deref &&
++                   intr->def.bit_size == 32 &&
++                   _mesa_set_search(fp32_required, &intr->def) == NULL) {
++                  nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
++                  nir_variable *var = deref ? nir_deref_instr_get_variable(deref) : NULL;
++                  if (var && var->data.mode == nir_var_shader_in &&
++                      glsl_get_base_type(glsl_without_array(var->type)) == GLSL_TYPE_FLOAT) {
++                     b.cursor = nir_after_instr(instr);
++                     nir_def *lo = nir_f2fmp(&b, &intr->def);
++                     nir_def *hi = nir_f2f32(&b, lo);
++                     nir_def_rewrite_uses_after(&intr->def, hi);
++                     progress = true;
++                  }
++               }
++               continue;
++            }
 +            if (instr->type != nir_instr_type_alu)
 +               continue;
 +            nir_alu_instr *alu = nir_instr_as_alu(instr);
@@ -358,6 +372,17 @@ index c07d556..1f4d944 100644
 + * (f2fp/f2f and prmt). Explicit Float16 operations (f2f16, 16-bit memory/IO,
 + * phis, exact ALU) pin their connected component and are never promoted.
 + */
++static int32_t
++block_loop_weight(nir_block *block)
++{
++   unsigned depth = 0;
++   for (nir_cf_node *cf = block->cf_node.parent; cf != NULL; cf = cf->parent) {
++      if (cf->type == nir_cf_node_loop)
++         depth++;
++   }
++   return depth == 0 ? 1 : (depth == 1 ? 8 : 32);
++}
++
 +static bool
 +nak_nir_opt_fp16_islands(nir_shader *nir, const struct nak_compiler *nak)
 +{
@@ -498,6 +523,7 @@ index c07d556..1f4d944 100644
 +
 +      /* Pass 2: pin components touched by non-promotable uses, and sum costs. */
 +      nir_foreach_block(block, impl) {
++         const int32_t w = block_loop_weight(block);
 +         nir_foreach_instr(instr, block) {
 +            if (instr->type == nir_instr_type_load_const)
 +               continue;
@@ -542,7 +568,7 @@ index c07d556..1f4d944 100644
 +            nir_alu_instr *alu = nir_instr_as_alu(instr);
 +            if ((alu->op == nir_op_unpack_32_2x16 || alu->op == nir_op_u2u16) && alu->def.bit_size == 16) {
 +               uint32_t r = uf_find(parent, alu->def.index);
-+               saved[r] += alu->def.num_components;
++               saved[r] += w * (int32_t)alu->def.num_components;
 +               continue;
 +            }
 +
@@ -553,10 +579,14 @@ index c07d556..1f4d944 100644
 +                  if (alu->op != nir_op_b2f16)
 +                     has_f2fmp_comp[r] = true;
 +                  if (alu->op == nir_op_f2fmp) {
++                     int32_t sw = block_loop_weight(
++                        nir_def_instr(alu->src[0].src.ssa)->block);
++                     if (sw > w)
++                        sw = w;
 +                     if (alu->def.num_components == 2 && nak->sm >= 86)
-+                        cost[r] += 1;
++                        cost[r] += sw;
 +                     else
-+                        cost[r] += 2 * alu->def.num_components;
++                        cost[r] += sw * 2 * (int32_t)alu->def.num_components;
 +                  }
 +               }
 +               continue;
@@ -569,7 +599,7 @@ index c07d556..1f4d944 100644
 +                   nir_def_instr(s)->type != nir_instr_type_load_const) {
 +                  uint32_t r = uf_find(parent, s->index);
 +                  if (alu->op == nir_op_f2f32)
-+                     cost[r] += 2 * alu->def.num_components;
++                     cost[r] += w * 2 * (int32_t)alu->def.num_components;
 +               }
 +               continue;
 +            }
@@ -608,9 +638,9 @@ index c07d556..1f4d944 100644
 +               continue;
 +
 +            if (fp16_op_is_packed_h2(alu->op) && alu->def.num_components == 2) {
-+               saved[r] += 1;
++               saved[r] += w;
 +            } else if (fp16_op_is_scalar_only(alu->op)) {
-+               cost[r] += alu->def.num_components;
++               cost[r] += w * (int32_t)alu->def.num_components;
 +            } else if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
 +                       alu->op == nir_op_vec4) {
 +               bool mixed = false;
@@ -621,7 +651,7 @@ index c07d556..1f4d944 100644
 +                  }
 +               }
 +               if (mixed)
-+                  cost[r] += 1;
++                  cost[r] += w;
 +            }
 +         }
 +      }
@@ -850,16 +880,7 @@ index c07d556..1f4d944 100644
  static bool
  atomic_supported(const nir_instr *instr, const void *data)
  {
-@@ -1725,6 +2514,8 @@ nak_postprocess_nir(nir_shader *nir,
-                                 : nak_mem_access_size_align,
-    };
-    OPT(nir, nir_lower_mem_access_bit_sizes, &mem_bit_size_options);
-+   if (nak->sm >= 75 && OPT(nir, nak_nir_opt_fp16_islands, nak))
-+      nak_optimize_nir(nir, nak);
-    OPT(nir, nir_lower_bit_size, lower_bit_size_cb, (void *)nak);
- 
-    OPT(nir, nir_opt_combine_barriers, NULL, NULL);
-@@ -1856,6 +2647,9 @@ nak_postprocess_nir(nir_shader *nir,
+@@ -1856,6 +2680,9 @@ nak_postprocess_nir(nir_shader *nir,
     OPT(nir, nir_opt_fp_math_ctrl);
     nak_optimize_nir(nir, nak);
  
@@ -869,6 +890,19 @@ index c07d556..1f4d944 100644
     do {
        progress = false;
        OPT(nir, nir_opt_algebraic_late);
+@@ -1877,6 +2704,12 @@ nak_postprocess_nir(nir_shader *nir,
+       }
+    } while (progress);
+ 
++   if (nak->sm >= 86) {
++      OPT(nir, nir_opt_vectorize, vectorize_filter_cb, (void *)nak);
++      OPT(nir, nir_opt_copy_prop);
++      OPT(nir, nir_opt_dce);
++   }
++
+    /* Hoist convergent loop-invariant values out of loops that sit in
+     * uniform control flow.  They land in uniform registers, so this costs no
+     * GPRs, and every iteration stops re-loading or re-computing them.
 diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
 index 4e01df0..fa9357c 100644
 --- a/src/nouveau/vulkan/nvk_shader.c
