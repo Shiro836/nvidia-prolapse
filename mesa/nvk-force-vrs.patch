@@ -1,0 +1,299 @@
+nvk: add opt-in driver-injected hardware VRS (NVK_FORCE_VRS / nvk_force_vrs)
+
+Add opt-in NVK_FORCE_VRS environment variable and nvk_force_vrs driconf
+performance option (off, 2x2, 2x1, 1x2, auto) for Turing..Blackwell 3D
+engines (NVC597+).
+
+Applies coarse shading rate via the existing NVC597 shading rate LUT and
+NVK_MME_SET_SHADING_RATE_CONTROL macro while automatically skipping:
+ - passes where the application already enables VRS or binds a VRS attachment,
+ - depth-only passes (no color attachment),
+ - color-only 2D/UI/post-process/meta passes (no depth attachment),
+ - small render targets (< 512 px in either dimension),
+ - fragment shaders using discard/demote, depth export, sample shading, or
+   sample mask reads.
+
+diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_buffer.h
+index cddcd29..44c1fa0 100644
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.h
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
+@@ -231,6 +231,7 @@ struct nvk_graphics_state {
+ 
+    VkShaderStageFlags shaders_dirty;
+    struct nvk_shader *shaders[MESA_SHADER_MESH + 1];
++   VkExtent2D forced_fsr;
+ 
+    struct nvk_cbuf_group {
+       uint16_t dirty;
+diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
+index 71f18ab..e61c535 100644
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -6,6 +6,7 @@
+ #include "nvk_entrypoints.h"
+ #include "nvk_cmd_buffer.h"
+ #include "nvk_device.h"
++#include "nvk_instance.h"
+ #include "nvk_format.h"
+ #include "nvk_image.h"
+ #include "nvk_image_view.h"
+@@ -3350,6 +3351,109 @@ vk_to_nvc597_shading_rate_log2(VkExtent2D rate_log2)
+    return vk_to_nvc597[idx];
+ }
+ 
++
++enum nvk_force_vrs_mode {
++   NVK_FORCE_VRS_OFF = 0,
++   NVK_FORCE_VRS_2X1,
++   NVK_FORCE_VRS_1X2,
++   NVK_FORCE_VRS_2X2,
++   NVK_FORCE_VRS_AUTO,
++};
++
++static enum nvk_force_vrs_mode
++nvk_parse_force_vrs_str(const char *str)
++{
++   if (str == NULL || str[0] == '\0')
++      return NVK_FORCE_VRS_OFF;
++   if (strcasecmp(str, "2x2") == 0)
++      return NVK_FORCE_VRS_2X2;
++   if (strcasecmp(str, "2x1") == 0)
++      return NVK_FORCE_VRS_2X1;
++   if (strcasecmp(str, "1x2") == 0)
++      return NVK_FORCE_VRS_1X2;
++   if (strcasecmp(str, "auto") == 0)
++      return NVK_FORCE_VRS_AUTO;
++   return NVK_FORCE_VRS_OFF;
++}
++
++static enum nvk_force_vrs_mode
++nvk_get_force_vrs_mode(const struct nvk_cmd_buffer *cmd)
++{
++   static int env_cached = -2;
++   if (unlikely(env_cached == -2)) {
++      const char *env = getenv("NVK_FORCE_VRS");
++      if (env != NULL && env[0] != '\0')
++         env_cached = (int)nvk_parse_force_vrs_str(env);
++      else
++         env_cached = -1;
++   }
++   if (env_cached >= 0)
++      return (enum nvk_force_vrs_mode)env_cached;
++
++   const struct nvk_physical_device *pdev =
++      nvk_device_physical(nvk_cmd_buffer_device((struct nvk_cmd_buffer *)cmd));
++   const struct nvk_instance *instance = nvk_physical_device_instance(pdev);
++   return nvk_parse_force_vrs_str(instance->drirc.performance.force_vrs);
++}
++
++/* Decide whether driver-injected coarse VRS applies to the current draw.
++ * Returns {0, 0} when disabled or skipped, otherwise the forced fragment size.
++ *
++ * Skips passes where coarse shading is unsafe or degrades UI/2D quality:
++ *  - App already requests VRS (dynamic rate or VRS attachment)
++ *  - Depth-only passes (no color attachments)
++ *  - Color-only 2D/UI/post-process/meta passes (no depth attachment)
++ *  - Small render targets (< 512 px in either dimension)
++ *  - Fragment shaders using discard/demote, depth export, sample shading,
++ *    or sample mask reads
++ */
++static VkExtent2D
++nvk_compute_forced_fsr(const struct nvk_cmd_buffer *cmd)
++{
++   const enum nvk_force_vrs_mode mode = nvk_get_force_vrs_mode(cmd);
++   if (mode == NVK_FORCE_VRS_OFF)
++      return (VkExtent2D){ 0, 0 };
++
++   const struct vk_dynamic_graphics_state *dyn =
++      &cmd->vk.dynamic_graphics_state;
++   const struct nvk_rendering_state *render = &cmd->state.gfx.render;
++   const struct nvk_shader *fs = cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT];
++
++   if (!vk_fragment_shading_rate_is_disabled(&dyn->fsr) ||
++       render->fsr_att.iview != NULL)
++      return (VkExtent2D){ 0, 0 };
++
++   if (render->color_att_count == 0 || render->depth_att.iview == NULL)
++      return (VkExtent2D){ 0, 0 };
++
++   if (render->area.extent.width < 512 || render->area.extent.height < 512)
++      return (VkExtent2D){ 0, 0 };
++
++   if (fs == NULL ||
++       fs->uses_discard ||
++       fs->sample_shading_enable ||
++       fs->info.fs.uses_sample_shading ||
++       fs->info.fs.writes_depth ||
++       fs->info.fs.reads_sample_mask)
++      return (VkExtent2D){ 0, 0 };
++
++   switch (mode) {
++   case NVK_FORCE_VRS_2X2:
++      return (VkExtent2D){ 2, 2 };
++   case NVK_FORCE_VRS_2X1:
++      return (VkExtent2D){ 2, 1 };
++   case NVK_FORCE_VRS_1X2:
++      return (VkExtent2D){ 1, 2 };
++   case NVK_FORCE_VRS_AUTO:
++      if (render->area.extent.width >= 1920 &&
++          render->area.extent.height >= 1080)
++         return (VkExtent2D){ 2, 2 };
++      return (VkExtent2D){ 2, 1 };
++   default:
++      return (VkExtent2D){ 0, 0 };
++   }
++}
++
+ static void
+ nvk_flush_fsr_state(struct nvk_cmd_buffer *cmd)
+ {
+@@ -3361,21 +3465,36 @@ nvk_flush_fsr_state(struct nvk_cmd_buffer *cmd)
+       return;
+    }
+ 
+-   if (!BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_FSR))
++   const VkExtent2D want_forced = nvk_compute_forced_fsr(cmd);
++   const bool forced_changed =
++      want_forced.width != cmd->state.gfx.forced_fsr.width ||
++      want_forced.height != cmd->state.gfx.forced_fsr.height;
++
++   if (!BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_FSR) && !forced_changed)
+       return;
+ 
+-   if (vk_fragment_shading_rate_is_disabled(&dyn->fsr)) {
++   cmd->state.gfx.forced_fsr = want_forced;
++
++   const bool use_forced = want_forced.width > 0 && want_forced.height > 0;
++   struct vk_fragment_shading_rate_state fsr = dyn->fsr;
++   if (use_forced) {
++      fsr.fragment_size = want_forced;
++      fsr.combiner_ops[0] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
++      fsr.combiner_ops[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
++   }
++
++   if (!use_forced && vk_fragment_shading_rate_is_disabled(&fsr)) {
+       struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
+       P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_SHADING_RATE_CONTROL));
+       P_INLINE_DATA(p, nvk_mme_shading_rate_control_enable(false));
+    } else {
+       struct nv_push *p = nvk_cmd_buffer_push(cmd, 2 + 16 * 3);
+ 
+-      assert(util_is_power_of_two_or_zero(dyn->fsr.fragment_size.width));
+-      assert(util_is_power_of_two_or_zero(dyn->fsr.fragment_size.height));
++      assert(util_is_power_of_two_or_zero(fsr.fragment_size.width));
++      assert(util_is_power_of_two_or_zero(fsr.fragment_size.height));
+       const VkExtent2D state_fs_log2 = {
+-         .width = util_logbase2(dyn->fsr.fragment_size.width),
+-         .height = util_logbase2(dyn->fsr.fragment_size.height),
++         .width = util_logbase2(fsr.fragment_size.width),
++         .height = util_logbase2(fsr.fragment_size.height),
+       };
+ 
+       for (uint32_t prim_idx = 0; prim_idx < 16; prim_idx++) {
+@@ -3385,7 +3504,7 @@ nvk_flush_fsr_state(struct nvk_cmd_buffer *cmd)
+          };
+ 
+          const VkExtent2D state_prim_fs_log2 =
+-            nvk_combine_fs_log2_rates(dyn->fsr.combiner_ops[0],
++            nvk_combine_fs_log2_rates(fsr.combiner_ops[0],
+                                       state_fs_log2, prim_fs_log2);
+ 
+          uint8_t rates[16] = {};
+@@ -3396,7 +3515,7 @@ nvk_flush_fsr_state(struct nvk_cmd_buffer *cmd)
+             };
+ 
+             const VkExtent2D fs_log2 =
+-               nvk_combine_fs_log2_rates(dyn->fsr.combiner_ops[1],
++               nvk_combine_fs_log2_rates(fsr.combiner_ops[1],
+                                          state_prim_fs_log2, att_fs_log2);
+ 
+             rates[att_idx] = vk_to_nvc597_shading_rate_log2(fs_log2);
+@@ -4204,8 +4323,10 @@ nvk_cmd_flush_gfx_dynamic_state(struct nvk_cmd_buffer *cmd)
+    struct vk_dynamic_graphics_state *dyn =
+       &cmd->vk.dynamic_graphics_state;
+ 
+-   if (!vk_dynamic_graphics_state_any_dirty(dyn))
++   if (!vk_dynamic_graphics_state_any_dirty(dyn)) {
++      nvk_flush_fsr_state(cmd);
+       return;
++   }
+ 
+    nvk_flush_vi_state(cmd);
+    nvk_flush_ia_state(cmd);
+diff --git a/src/nouveau/vulkan/nvk_drirc_gen.py b/src/nouveau/vulkan/nvk_drirc_gen.py
+index 21c48c2..794dce1 100644
+--- a/src/nouveau/vulkan/nvk_drirc_gen.py
++++ b/src/nouveau/vulkan/nvk_drirc_gen.py
+@@ -25,7 +25,11 @@ def declare_options():
+           c_name="app_layer"),
+     ]
+ 
+-    performance_options = []
++    performance_options = [
++        S("nvk_force_vrs", "",
++          "Force coarse fragment shading rate on eligible 3D passes (off, 2x2, 2x1, 1x2, auto).",
++          c_name="force_vrs"),
++    ]
+     features_options = []
+     misc_options = [
+         # Overrides for forcing re-compilation of pipelines when
+diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
+index fa9357c..7499749 100644
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -1167,6 +1167,8 @@ nvk_compile_shader_lowered(struct nvk_device *dev,
+ 
+    result = nvk_compile_nir(dev, nir, info->flags, info->robustness,
+                             fs_key, shader);
++   const bool uses_discard =
++      nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_discard;
+    ralloc_free(nir);
+    if (result != VK_SUCCESS) {
+       nvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+@@ -1182,6 +1184,7 @@ nvk_compile_shader_lowered(struct nvk_device *dev,
+    }
+ 
+    if (info->stage == MESA_SHADER_FRAGMENT) {
++      shader->uses_discard = uses_discard;
+       if (state != NULL && state->ms != NULL) {
+          shader->sample_shading_enable = state->ms->sample_shading_enable;
+          if (state->ms->sample_shading_enable)
+@@ -1356,6 +1359,9 @@ nvk_deserialize_shader(struct vk_device *vk_dev,
+    bool sample_shading_enable;
+    blob_copy_bytes(blob, &sample_shading_enable, sizeof(sample_shading_enable));
+ 
++   bool uses_discard;
++   blob_copy_bytes(blob, &uses_discard, sizeof(uses_discard));
++
+    float min_sample_shading;
+    blob_copy_bytes(blob, &min_sample_shading, sizeof(min_sample_shading));
+ 
+@@ -1379,6 +1385,7 @@ nvk_deserialize_shader(struct vk_device *vk_dev,
+    shader->info = info;
+    shader->cbuf_map = cbuf_map;
+    shader->sample_shading_enable = sample_shading_enable;
++   shader->uses_discard = uses_discard;
+    shader->min_sample_shading = min_sample_shading;
+    shader->code_size = code_size;
+    shader->data_size = data_size;
+@@ -1441,6 +1448,8 @@ nvk_shader_serialize(struct vk_device *vk_dev,
+    blob_write_bytes(blob, &shader->cbuf_map, sizeof(shader->cbuf_map));
+    blob_write_bytes(blob, &shader->sample_shading_enable,
+                     sizeof(shader->sample_shading_enable));
++   blob_write_bytes(blob, &shader->uses_discard,
++                    sizeof(shader->uses_discard));
+    blob_write_bytes(blob, &shader->min_sample_shading,
+                     sizeof(shader->min_sample_shading));
+    blob_write_uint8(blob, nvk_shader_get_shader_version_override(dev, shader->info.stage));
+diff --git a/src/nouveau/vulkan/nvk_shader.h b/src/nouveau/vulkan/nvk_shader.h
+index 782a788..b6cf943 100644
+--- a/src/nouveau/vulkan/nvk_shader.h
++++ b/src/nouveau/vulkan/nvk_shader.h
+@@ -100,6 +100,7 @@ struct nvk_shader {
+ 
+    /* Only relevant for fragment shaders */
+    bool sample_shading_enable;
++   bool uses_discard;
+    float min_sample_shading;
+ 
+    struct nak_shader_bin *nak;

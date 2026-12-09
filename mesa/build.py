@@ -294,6 +294,7 @@ NVK_PATCHES = (
     # Lower SPIR-V RelaxedPrecision to native FP16 (HFMA2/HADD2/HMUL2/F2FP) on
     # SM75+, plus opt-in NVK_TURBO_FP16=1 fragment FP16 promotion.
     "nvk-relaxed-precision-fp16.patch",
+    "nvk-force-vrs.patch",
 )
 
 NVK_PATCH_LIST = [HERE / name for name in NVK_PATCHES]
