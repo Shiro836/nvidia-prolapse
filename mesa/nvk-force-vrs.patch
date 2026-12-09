@@ -1,8 +1,9 @@
-nvk: add opt-in driver-injected hardware VRS (NVK_FORCE_VRS / nvk_force_vrs)
+nvk: add opt-in driver-injected hardware VRS (NVK_FORCE_VRS / Android props / driconf)
 
-Add opt-in NVK_FORCE_VRS environment variable and nvk_force_vrs driconf
-performance option (off, 2x2, 2x1, 1x2, auto) for Turing..Blackwell 3D
-engines (NVC597+).
+Add opt-in NVK_FORCE_VRS environment variable, Android system properties
+(debug.nvk.force_vrs / persist.waydroid.nvk_force_vrs), and nvk_force_vrs
+driconf performance option (off, 2x2, 2x1, 1x2, auto) for Turing..Blackwell
+3D engines (NVC597+).
 
 Applies coarse shading rate via the existing NVC597 shading rate LUT and
 NVK_MME_SET_SHADING_RATE_CONTROL macro while automatically skipping:
@@ -26,18 +27,22 @@ index cddcd29..44c1fa0 100644
     struct nvk_cbuf_group {
        uint16_t dirty;
 diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
-index 71f18ab..e61c535 100644
+index 71f18ab..e476571 100644
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
-@@ -6,6 +6,7 @@
+@@ -6,6 +6,11 @@
  #include "nvk_entrypoints.h"
  #include "nvk_cmd_buffer.h"
  #include "nvk_device.h"
 +#include "nvk_instance.h"
++#include <strings.h>
++#ifdef __ANDROID__
++#include <sys/system_properties.h>
++#endif
  #include "nvk_format.h"
  #include "nvk_image.h"
  #include "nvk_image_view.h"
-@@ -3350,6 +3351,109 @@ vk_to_nvc597_shading_rate_log2(VkExtent2D rate_log2)
+@@ -3350,6 +3355,116 @@ vk_to_nvc597_shading_rate_log2(VkExtent2D rate_log2)
     return vk_to_nvc597[idx];
  }
  
@@ -72,10 +77,17 @@ index 71f18ab..e61c535 100644
 +   static int env_cached = -2;
 +   if (unlikely(env_cached == -2)) {
 +      const char *env = getenv("NVK_FORCE_VRS");
-+      if (env != NULL && env[0] != '\0')
++      if (env != NULL && env[0] != '\0') {
 +         env_cached = (int)nvk_parse_force_vrs_str(env);
-+      else
++      } else {
 +         env_cached = -1;
++#ifdef __ANDROID__
++         char prop[PROP_VALUE_MAX] = { 0 };
++         if (__system_property_get("debug.nvk.force_vrs", prop) > 0 ||
++             __system_property_get("persist.waydroid.nvk_force_vrs", prop) > 0)
++            env_cached = (int)nvk_parse_force_vrs_str(prop);
++#endif
++      }
 +   }
 +   if (env_cached >= 0)
 +      return (enum nvk_force_vrs_mode)env_cached;
@@ -147,7 +159,7 @@ index 71f18ab..e61c535 100644
  static void
  nvk_flush_fsr_state(struct nvk_cmd_buffer *cmd)
  {
-@@ -3361,21 +3465,36 @@ nvk_flush_fsr_state(struct nvk_cmd_buffer *cmd)
+@@ -3361,21 +3476,36 @@ nvk_flush_fsr_state(struct nvk_cmd_buffer *cmd)
        return;
     }
  
@@ -190,7 +202,7 @@ index 71f18ab..e61c535 100644
        };
  
        for (uint32_t prim_idx = 0; prim_idx < 16; prim_idx++) {
-@@ -3385,7 +3504,7 @@ nvk_flush_fsr_state(struct nvk_cmd_buffer *cmd)
+@@ -3385,7 +3515,7 @@ nvk_flush_fsr_state(struct nvk_cmd_buffer *cmd)
           };
  
           const VkExtent2D state_prim_fs_log2 =
@@ -199,7 +211,7 @@ index 71f18ab..e61c535 100644
                                        state_fs_log2, prim_fs_log2);
  
           uint8_t rates[16] = {};
-@@ -3396,7 +3515,7 @@ nvk_flush_fsr_state(struct nvk_cmd_buffer *cmd)
+@@ -3396,7 +3526,7 @@ nvk_flush_fsr_state(struct nvk_cmd_buffer *cmd)
              };
  
              const VkExtent2D fs_log2 =
@@ -208,7 +220,7 @@ index 71f18ab..e61c535 100644
                                           state_prim_fs_log2, att_fs_log2);
  
              rates[att_idx] = vk_to_nvc597_shading_rate_log2(fs_log2);
-@@ -4204,8 +4323,10 @@ nvk_cmd_flush_gfx_dynamic_state(struct nvk_cmd_buffer *cmd)
+@@ -4204,8 +4334,10 @@ nvk_cmd_flush_gfx_dynamic_state(struct nvk_cmd_buffer *cmd)
     struct vk_dynamic_graphics_state *dyn =
        &cmd->vk.dynamic_graphics_state;
  
@@ -238,10 +250,10 @@ index 21c48c2..794dce1 100644
      misc_options = [
          # Overrides for forcing re-compilation of pipelines when
 diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
-index fa9357c..7499749 100644
+index 28d05c4..7aca8f8 100644
 --- a/src/nouveau/vulkan/nvk_shader.c
 +++ b/src/nouveau/vulkan/nvk_shader.c
-@@ -1167,6 +1167,8 @@ nvk_compile_shader_lowered(struct nvk_device *dev,
+@@ -1194,6 +1194,8 @@ nvk_compile_shader_lowered(struct nvk_device *dev,
  
     result = nvk_compile_nir(dev, nir, info->flags, info->robustness,
                              fs_key, shader);
@@ -250,7 +262,7 @@ index fa9357c..7499749 100644
     ralloc_free(nir);
     if (result != VK_SUCCESS) {
        nvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
-@@ -1182,6 +1184,7 @@ nvk_compile_shader_lowered(struct nvk_device *dev,
+@@ -1209,6 +1211,7 @@ nvk_compile_shader_lowered(struct nvk_device *dev,
     }
  
     if (info->stage == MESA_SHADER_FRAGMENT) {
@@ -258,7 +270,7 @@ index fa9357c..7499749 100644
        if (state != NULL && state->ms != NULL) {
           shader->sample_shading_enable = state->ms->sample_shading_enable;
           if (state->ms->sample_shading_enable)
-@@ -1356,6 +1359,9 @@ nvk_deserialize_shader(struct vk_device *vk_dev,
+@@ -1383,6 +1386,9 @@ nvk_deserialize_shader(struct vk_device *vk_dev,
     bool sample_shading_enable;
     blob_copy_bytes(blob, &sample_shading_enable, sizeof(sample_shading_enable));
  
@@ -268,7 +280,7 @@ index fa9357c..7499749 100644
     float min_sample_shading;
     blob_copy_bytes(blob, &min_sample_shading, sizeof(min_sample_shading));
  
-@@ -1379,6 +1385,7 @@ nvk_deserialize_shader(struct vk_device *vk_dev,
+@@ -1406,6 +1412,7 @@ nvk_deserialize_shader(struct vk_device *vk_dev,
     shader->info = info;
     shader->cbuf_map = cbuf_map;
     shader->sample_shading_enable = sample_shading_enable;
@@ -276,7 +288,7 @@ index fa9357c..7499749 100644
     shader->min_sample_shading = min_sample_shading;
     shader->code_size = code_size;
     shader->data_size = data_size;
-@@ -1441,6 +1448,8 @@ nvk_shader_serialize(struct vk_device *vk_dev,
+@@ -1468,6 +1475,8 @@ nvk_shader_serialize(struct vk_device *vk_dev,
     blob_write_bytes(blob, &shader->cbuf_map, sizeof(shader->cbuf_map));
     blob_write_bytes(blob, &shader->sample_shading_enable,
                      sizeof(shader->sample_shading_enable));

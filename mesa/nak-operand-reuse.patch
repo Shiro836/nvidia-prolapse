@@ -5,10 +5,12 @@ Blackwell (matching nvdisasm -b SM120 / nvcc -arch=sm_120) and add a post-
 delay per-block operand reuse assignment pass in calc_instr_deps.rs for
 verified non-uniform SM70+ ALU opcodes. Marks port p on an earlier GPR reader
 when a subsequent instruction within a short window reads the same unmodified
-GPR on the same hardware port, and keeps !yield set across the window.
+GPR on the same hardware port, and keeps !yield set only across fixed-latency
+ALU instructions (never across variable-latency wr_bar/rd_bar ops such as
+TEX/LD/LDC/IPA/MUFU/F2F).
 
 diff --git a/src/nouveau/compiler/nak/calc_instr_deps.rs b/src/nouveau/compiler/nak/calc_instr_deps.rs
-index 463e3f508bb..7b546153065 100644
+index 463e3f5..58c75fb 100644
 --- a/src/nouveau/compiler/nak/calc_instr_deps.rs
 +++ b/src/nouveau/compiler/nak/calc_instr_deps.rs
 @@ -1174,6 +1174,7 @@ impl Shader<'_> {
@@ -19,7 +21,7 @@ index 463e3f508bb..7b546153065 100644
              }
  
              if DEBUG.cycles() {
-@@ -1190,6 +1191,186 @@ impl Shader<'_> {
+@@ -1190,6 +1191,191 @@ impl Shader<'_> {
      }
  }
  
@@ -145,6 +147,8 @@ index 463e3f508bb..7b546153065 100644
 +        for i in 0..n {
 +            if !b.instrs[i].pred.is_true()
 +                || b.instrs[i].deps.wt_bar_mask != 0
++                || b.instrs[i].deps.wr_bar().is_some()
++                || b.instrs[i].deps.rd_bar().is_some()
 +                || b.instrs[i].deps.delay == 0
 +                || b.instrs[i].deps.delay > 6
 +                || is_reuse_barrier_op(&b.instrs[i])
@@ -190,7 +194,10 @@ index 463e3f508bb..7b546153065 100644
 +                        }
 +                    }
 +
-+                    if next.deps.delay > 6 {
++                    if next.deps.wr_bar().is_some()
++                        || next.deps.rd_bar().is_some()
++                        || next.deps.delay > 6
++                    {
 +                        break;
 +                    }
 +                }
@@ -207,7 +214,7 @@ index 463e3f508bb..7b546153065 100644
  mod tests {
      use super::*;
 diff --git a/src/nouveau/compiler/nak/ir.rs b/src/nouveau/compiler/nak/ir.rs
-index 612a7df9ae7..3f560a309dd 100644
+index 612a7df..3f560a3 100644
 --- a/src/nouveau/compiler/nak/ir.rs
 +++ b/src/nouveau/compiler/nak/ir.rs
 @@ -8781,7 +8781,6 @@ impl InstrDeps {
@@ -219,7 +226,7 @@ index 612a7df9ae7..3f560a309dd 100644
          assert!(idx < 6);
          self.reuse_mask |= 1_u8 << idx;
 diff --git a/src/nouveau/compiler/nak/sm70_encode.rs b/src/nouveau/compiler/nak/sm70_encode.rs
-index 8fd721ac2f7..5a436c70b6b 100644
+index 8fd721a..5a436c7 100644
 --- a/src/nouveau/compiler/nak/sm70_encode.rs
 +++ b/src/nouveau/compiler/nak/sm70_encode.rs
 @@ -310,13 +310,11 @@ impl SM70Encoder<'_> {

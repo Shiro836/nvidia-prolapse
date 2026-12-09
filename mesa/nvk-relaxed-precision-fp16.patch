@@ -1,4 +1,4 @@
-nvk, nak: lower SPIR-V RelaxedPrecision to packed FP16 with island cost model and NVK_TURBO_FP16
+nvk, nak: lower SPIR-V RelaxedPrecision to packed FP16 with SM80+ cost model and NVK_TURBO_FP16
 
 Enable spirv_to_nir mediump_16bit_alu and nir_lower_mediump_vars on SM75+
 (Turing..Blackwell) and add nir_opt_phi_precision in nak_optimize_nir().
@@ -7,16 +7,18 @@ f2fmp(f2f32(x)) across chains, then run a late nir_opt_vectorize pass after
 nir_opt_algebraic_late converts remaining boundary f2fmp to f2f16 so SM86+
 emits packed F2FP.
 
-Add loop-depth-weighted nak_nir_opt_fp16_islands() before
-nir_opt_algebraic_late to keep packed f16vec2 (H*2) islands when ALU savings
-exceed f2fp/f2f/prmt conversion overhead and promote unprofitable scalar or
-conversion-bound mediump islands back to FP32 without touching explicit
-Float16 operations.
+Add loop-depth-weighted nak_nir_opt_fp16_islands() before nir_lower_bit_size
+(before 16-bit bcsel is wrapped in u2u32/u2u16) and before
+nir_opt_algebraic_late. On SM80+, require dense 2-wide H*2 packing and
+strict margin over f2fp/f2f/prmt conversion overhead (and disallow
+conversion-bearing 16-bit loop phis) so FP16 lowers genuinely packed vec2
+chains without increasing GPR count or dropping SM warp occupancy.
 
-Add opt-in NVK_TURBO_FP16=1 (hashed into compiler flags) for aggressive
-fragment shading FP16 promotion while preserving FP32 for gl_FragCoord, depth
-export, texture coordinates/LOD/bias, derivatives, SSBO/global/image stores,
-and float-to-int conversions.
+Add opt-in NVK_TURBO_FP16 (plus Android system properties
+debug.nvk.turbo_fp16 / persist.waydroid.nvk_turbo_fp16, hashed into compiler
+flags) for aggressive fragment shading FP16 promotion while preserving FP32
+for gl_FragCoord, depth export, texture coordinates/LOD/bias, derivatives,
+SSBO/global/image stores, and float-to-int conversions.
 
 diff --git a/src/nouveau/compiler/nak.h b/src/nouveau/compiler/nak.h
 index 332967b..26227a9 100644
@@ -32,7 +34,7 @@ index 332967b..26227a9 100644
  
  struct nak_sample_location {
 diff --git a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
-index c07d556..834e95d 100644
+index adcccf5..27900aa 100644
 --- a/src/nouveau/compiler/nak_nir.c
 +++ b/src/nouveau/compiler/nak_nir.c
 @@ -5,6 +5,7 @@
@@ -51,7 +53,7 @@ index c07d556..834e95d 100644
        LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_algebraic);
        LOOP_OPT(nir, nir_lower_constant_convert_alu_types);
        LOOP_OPT(nir, nir_opt_constant_folding);
-@@ -1220,6 +1222,828 @@ nak_link_shaders(nir_shader **shaders, uint32_t shader_count,
+@@ -1229,6 +1231,857 @@ nak_link_shaders(nir_shader **shaders, uint32_t shader_count,
                           nak_optimize_nir_cb, (void *)nak);
  }
  
@@ -417,8 +419,11 @@ index c07d556..834e95d 100644
 +      bool *pinned = rzalloc_array(parent, bool, n);
 +      bool *is_f16_node = rzalloc_array(parent, bool, n);
 +      int32_t *saved = rzalloc_array(parent, int32_t, n);
++      int32_t *scalar = rzalloc_array(parent, int32_t, n);
 +      int32_t *cost = rzalloc_array(parent, int32_t, n);
 +      bool *has_f2fmp_comp = rzalloc_array(parent, bool, n);
++      bool *has_phi_comp = rzalloc_array(parent, bool, n);
++      bool *has_loop_conv = rzalloc_array(parent, bool, n);
 +
 +      for (uint32_t i = 0; i < n; i++)
 +         parent[i] = i;
@@ -550,8 +555,12 @@ index c07d556..834e95d 100644
 +                  }
 +                  break;
 +               }
-+               case nir_instr_type_phi:
++               case nir_instr_type_phi: {
++                  nir_phi_instr *phi = nir_instr_as_phi(instr);
++                  if (phi->def.bit_size == 16)
++                     has_phi_comp[uf_find(parent, phi->def.index)] = true;
 +                  break;
++               }
 +               case nir_instr_type_deref: {
 +                  nir_deref_instr *d = nir_instr_as_deref(instr);
 +                  if (d->deref_type == nir_deref_type_array &&
@@ -587,6 +596,8 @@ index c07d556..834e95d 100644
 +                        cost[r] += sw;
 +                     else
 +                        cost[r] += sw * 2 * (int32_t)alu->def.num_components;
++                     if (sw > 1)
++                        has_loop_conv[r] = true;
 +                  }
 +               }
 +               continue;
@@ -598,8 +609,11 @@ index c07d556..834e95d 100644
 +               if (s->bit_size == 16 &&
 +                   nir_def_instr(s)->type != nir_instr_type_load_const) {
 +                  uint32_t r = uf_find(parent, s->index);
-+                  if (alu->op == nir_op_f2f32)
++                  if (alu->op == nir_op_f2f32) {
 +                     cost[r] += w * 2 * (int32_t)alu->def.num_components;
++                     if (w > 1)
++                        has_loop_conv[r] = true;
++                  }
 +               }
 +               continue;
 +            }
@@ -639,6 +653,8 @@ index c07d556..834e95d 100644
 +
 +            if (fp16_op_is_packed_h2(alu->op) && alu->def.num_components == 2) {
 +               saved[r] += w;
++            } else if (fp16_op_is_packed_h2(alu->op) && alu->def.num_components == 1) {
++               scalar[r] += w;
 +            } else if (fp16_op_is_scalar_only(alu->op)) {
 +               cost[r] += w * (int32_t)alu->def.num_components;
 +            } else if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
@@ -669,9 +685,24 @@ index c07d556..834e95d 100644
 +         if (!is_f16_node[i])
 +            continue;
 +         uint32_t r = uf_find(parent, i);
-+         if (!pinned[r] && has_f2fmp_comp[r] && saved[r] <= cost[r]) {
-+            promote[r] = true;
-+            any_promote = true;
++         if (!pinned[r] && has_f2fmp_comp[r]) {
++            /* On SM80+, non-tensor FP16 needs dense 2-wide H*2 packing and low
++             * conversion overhead to beat FP32 without raising GPR pressure.
++             * SM75 has 2:1 native FP16 throughput and accepts a tighter margin.
++             */
++            bool profitable;
++            if (nak->sm >= 80) {
++               profitable = saved[r] > 2 * cost[r] &&
++                            saved[r] >= 2 * scalar[r] &&
++                            !(has_phi_comp[r] &&
++                              (has_loop_conv[r] || saved[r] < 4 * scalar[r]));
++            } else {
++               profitable = saved[r] > cost[r] && saved[r] >= scalar[r];
++            }
++            if (!profitable) {
++               promote[r] = true;
++               any_promote = true;
++            }
 +         }
 +      }
 +
@@ -880,7 +911,16 @@ index c07d556..834e95d 100644
  static bool
  atomic_supported(const nir_instr *instr, const void *data)
  {
-@@ -1856,6 +2680,9 @@ nak_postprocess_nir(nir_shader *nir,
+@@ -1734,6 +2587,8 @@ nak_postprocess_nir(nir_shader *nir,
+                                 : nak_mem_access_size_align,
+    };
+    OPT(nir, nir_lower_mem_access_bit_sizes, &mem_bit_size_options);
++   if (nak->sm >= 75 && OPT(nir, nak_nir_opt_fp16_islands, nak))
++      nak_optimize_nir(nir, nak);
+    OPT(nir, nir_lower_bit_size, lower_bit_size_cb, (void *)nak);
+ 
+    OPT(nir, nir_opt_combine_barriers, NULL, NULL);
+@@ -1865,6 +2720,9 @@ nak_postprocess_nir(nir_shader *nir,
     OPT(nir, nir_opt_fp_math_ctrl);
     nak_optimize_nir(nir, nak);
  
@@ -890,7 +930,7 @@ index c07d556..834e95d 100644
     do {
        progress = false;
        OPT(nir, nir_opt_algebraic_late);
-@@ -1877,6 +2704,12 @@ nak_postprocess_nir(nir_shader *nir,
+@@ -1886,6 +2744,12 @@ nak_postprocess_nir(nir_shader *nir,
        }
     } while (progress);
  
@@ -904,26 +944,60 @@ index c07d556..834e95d 100644
      * uniform control flow.  They land in uniform registers, so this costs no
      * GPRs, and every iteration stops re-loading or re-computing them.
 diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
-index 4e01df0..fa9357c 100644
+index 4e01df0..28d05c4 100644
 --- a/src/nouveau/vulkan/nvk_shader.c
 +++ b/src/nouveau/vulkan/nvk_shader.c
-@@ -67,6 +67,15 @@ shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
+@@ -3,6 +3,10 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "nvk_shader.h"
++#include <strings.h>
++#ifdef __ANDROID__
++#include <sys/system_properties.h>
++#endif
+ 
+ #include "nvk_cmd_buffer.h"
+ #include "nvk_descriptor_set_layout.h"
+@@ -67,6 +71,38 @@ shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
     *size = comp_size * length, *align = comp_size;
  }
  
 +static bool
++nvk_parse_bool_str(const char *str)
++{
++   if (str == NULL || str[0] == '\0')
++      return false;
++   return strcmp(str, "1") == 0 ||
++          strcasecmp(str, "true") == 0 ||
++          strcasecmp(str, "yes") == 0 ||
++          strcasecmp(str, "on") == 0;
++}
++
++static bool
 +nvk_turbo_fp16(void)
 +{
 +   static int cached = -1;
-+   if (unlikely(cached < 0))
-+      cached = debug_get_bool_option("NVK_TURBO_FP16", false) ? 1 : 0;
++   if (unlikely(cached < 0)) {
++      const char *env = getenv("NVK_TURBO_FP16");
++      if (env != NULL && env[0] != '\0') {
++         cached = nvk_parse_bool_str(env) ? 1 : 0;
++      } else {
++         cached = 0;
++#ifdef __ANDROID__
++         char prop[PROP_VALUE_MAX] = { 0 };
++         if (__system_property_get("debug.nvk.turbo_fp16", prop) > 0 ||
++             __system_property_get("persist.waydroid.nvk_turbo_fp16", prop) > 0)
++            cached = nvk_parse_bool_str(prop) ? 1 : 0;
++#endif
++      }
++   }
 +   return cached != 0;
 +}
 +
  uint64_t
  nvk_physical_device_compiler_flags(const struct nvk_physical_device *pdev)
  {
-@@ -81,6 +90,8 @@ nvk_physical_device_compiler_flags(const struct nvk_physical_device *pdev)
+@@ -81,6 +117,8 @@ nvk_physical_device_compiler_flags(const struct nvk_physical_device *pdev)
        | (use_edb_buffer_views ? 1 << 13 : 0)
        | (instance->drirc.misc.ssbo_align_4b ? 1 << 14 : 0)
        | (instance->drirc.misc.force_nan_preserve_min_max ? 1 << 15 : 0)
@@ -932,7 +1006,7 @@ index 4e01df0..fa9357c 100644
        | (nak_flags << 48);
  }
  
-@@ -146,6 +157,7 @@ nvk_get_spirv_options(struct vk_physical_device *vk_pdev,
+@@ -146,6 +184,7 @@ nvk_get_spirv_options(struct vk_physical_device *vk_pdev,
     const struct nvk_instance *instance = nvk_physical_device_instance(pdev);
  
     return (struct spirv_to_nir_options) {
@@ -940,7 +1014,7 @@ index 4e01df0..fa9357c 100644
        .ssbo_addr_format = nvk_ssbo_addr_format(pdev, rs),
        .phys_ssbo_addr_format = nir_address_format_64bit_global,
        .ubo_addr_format = nvk_ubo_addr_format(pdev, rs),
-@@ -167,6 +179,12 @@ nvk_preprocess_nir(struct vk_physical_device *vk_pdev,
+@@ -167,6 +206,12 @@ nvk_preprocess_nir(struct vk_physical_device *vk_pdev,
     const struct nvk_physical_device *pdev =
        container_of(vk_pdev, struct nvk_physical_device, vk);
  
