@@ -36,7 +36,7 @@ diff --git a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
 index 12f93a0c48e..2c8ea0c3286 100644
 --- a/src/nouveau/compiler/nak_nir.c
 +++ b/src/nouveau/compiler/nak_nir.c
-@@ -1176,6 +1176,50 @@ type_size_vec4(const struct glsl_type *type, bool bindless)
+@@ -1176,6 +1176,59 @@ type_size_vec4(const struct glsl_type *type, bool bindless)
     return glsl_count_vec4_slots(type, false, bindless);
  }
  
@@ -68,6 +68,15 @@ index 12f93a0c48e..2c8ea0c3286 100644
 +      nir_shader *nir = shaders[i];
 +      nir_variable_mode varying_mask = nir_varying_var_mask(nir);
 +      if (nir->info.stage == MESA_SHADER_FRAGMENT) {
++         /* spirv_to_nir emits FS gl_PrimitiveID as a system value, while
++          * nir_opt_varyings treats GS->FS VARYING_SLOT_PRIMITIVE_ID as a
++          * removable varying; lower it to a varying input first so GS stores
++          * are preserved and matched.
++          */
++         const struct nir_lower_sysvals_to_varyings_options sysvals_opts = {
++            .primitive_id = true,
++         };
++         OPT(nir, nir_lower_sysvals_to_varyings, &sysvals_opts);
 +         OPT(nir, nir_lower_indirect_derefs_to_if_else_trees,
 +             varying_mask, UINT32_MAX);
 +         OPT(nir, nir_lower_io, varying_mask, type_size_vec4,
