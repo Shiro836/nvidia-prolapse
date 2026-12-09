@@ -3,13 +3,15 @@
 
 use core::ffi::{c_uint, c_void};
 use core::mem::MaybeUninit;
+use core::sync::atomic::Ordering;
 
 use nv_rm_core::conv::{const_u32_from_usize, usize_from_u32};
 use nvrm_logic::emit::{
     emit_cbuf_bind, emit_dispatch_indirect_pre_turing_hdr, emit_dispatch_indirect_pre_turing_tail,
     emit_dispatch_indirect_turing, emit_dispatch_pcas, emit_flush_shader_data,
-    emit_inval_tex_pools_compute, emit_invalidate_mme_data, emit_invalidate_shader_data,
-    emit_render_wfi, emit_slm_compute, emit_tex_pools_compute,
+    emit_inval_sked_caches, emit_inval_tex_pools_compute, emit_invalidate_mme_data,
+    emit_invalidate_shader_data, emit_invalidates, emit_render_wfi, emit_slm_compute,
+    emit_tex_pools_compute,
 };
 use nvrm_logic::mthd::class;
 use nvrm_logic::state::{
@@ -261,6 +263,8 @@ extern "C" fn memory_barrier_cb(pctx: *mut pipe_context, flags: c_uint) {
             emit_invalidate_mme_data(&mut push, info.cls_eng3d);
         }
         ctx.push_end(push);
+        ctx.gfx_dirty_for_compute = false;
+        ctx.inval = Inval::EMPTY;
     });
 }
 
@@ -464,9 +468,34 @@ fn emit_compute_kick(
     desc_addr: u64,
     qmd_addr: u64,
 ) {
+    let cur_shader_gen = {
+        // SAFETY: `ctx.base.screen` is live.
+        unsafe { NvrmScreen::from_pipe(ctx.base.screen) }
+            .shader_gen
+            .load(Ordering::Acquire)
+    };
     let mut push = ctx.push_begin(96 + tex_write_dw);
-    emit_render_wfi(&mut push);
-    emit_invalidate_shader_data(&mut push, screen_info.cls_compute);
+    if ctx.gfx_dirty_for_compute {
+        // Order compute reads after prior 3D ROP writes in the same batch without requiring
+        // an explicit `glMemoryBarrier` (OpenGL FBO -> texture readback coherence).
+        emit_render_wfi(&mut push);
+        ctx.inval.insert(Inval::TEX_DATA);
+        ctx.gfx_dirty_for_compute = false;
+    }
+    if cur_shader_gen != ctx.shader_gen_seen {
+        ctx.inval.insert(Inval::INSTR);
+        ctx.shader_gen_seen = cur_shader_gen;
+    }
+    let new_batch = ctx.cs_batch_seq != ctx.flush_seq + 1;
+    if new_batch {
+        emit_inval_sked_caches(&mut push, screen_info.cls_compute);
+        ctx.inval.insert(Inval::BATCH);
+        ctx.cs_batch_seq = ctx.flush_seq + 1;
+    }
+    if !ctx.inval.is_empty() {
+        emit_invalidates(&mut push, ctx.inval);
+        ctx.inval = Inval::EMPTY;
+    }
     tex_pool_write(ctx, &mut push, true);
 
     if tex_addr != 0 {
@@ -477,13 +506,17 @@ fn emit_compute_kick(
         emit_inval_tex_pools_compute(&mut push);
     }
 
-    if ctx.slm.is_valid() {
+    if ctx.slm.is_valid()
+        && (new_batch || ctx.cs_slm_va != ctx.slm.va || ctx.cs_slm_per_tpc != ctx.slm_per_tpc)
+    {
         emit_slm_compute(
             &mut push,
             screen_info.cls_compute,
             ctx.slm.va,
             ctx.slm_per_tpc,
         );
+        ctx.cs_slm_va = ctx.slm.va;
+        ctx.cs_slm_per_tpc = ctx.slm_per_tpc;
     }
 
     if !info.indirect.is_null() {

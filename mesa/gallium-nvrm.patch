@@ -76,7 +76,7 @@ diff --git a/src/gallium/auxiliary/target-helpers/drm_helper.h b/src/gallium/aux
 index 65481b37ce371d1390e6b04d38b004e3bbb285c0..cdf5802a48bce3314d828278f09f12d3c31672e0 100644
 --- a/src/gallium/auxiliary/target-helpers/drm_helper.h
 +++ b/src/gallium/auxiliary/target-helpers/drm_helper.h
-@@ -120,6 +120,21 @@ DRM_DRIVER_DESCRIPTOR(crocus, crocus_driconf, ARRAY_SIZE(crocus_driconf),
+@@ -120,6 +120,25 @@ DRM_DRIVER_DESCRIPTOR(crocus, crocus_driconf, ARRAY_SIZE(crocus_driconf),
  DRM_DRIVER_DESCRIPTOR_STUB(crocus)
  #endif
  
@@ -89,7 +89,11 @@ index 65481b37ce371d1390e6b04d38b004e3bbb285c0..cdf5802a48bce3314d828278f09f12d3
 +   struct pipe_screen *screen = nvrm_screen_create(fd, config);
 +   return screen ? debug_screen_wrap(screen) : NULL;
 +}
-+DRM_DRIVER_DESCRIPTOR(nvrm, NULL, 0)
++
++const driOptionDescription nvrm_driconf[] = {
++      #include "nvrm/driinfo_nvrm.h"
++};
++DRM_DRIVER_DESCRIPTOR(nvrm, nvrm_driconf, ARRAY_SIZE(nvrm_driconf))
 +
 +#else
 +DRM_DRIVER_DESCRIPTOR_STUB(nvrm)

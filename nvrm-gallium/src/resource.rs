@@ -14,11 +14,12 @@ use nvrm_logic::state::{
 };
 use nvrm_sys::{
     NIL_IMAGE_DIM_2D, NIL_IMAGE_USAGE_2D_VIEW_BIT, NIL_IMAGE_USAGE_UNCOMPRESSED_BIT,
-    PIPE_BIND_LINEAR, PIPE_BIND_SHARED, PIPE_BUFFER, PIPE_FORMAT_S8_UINT,
+    PIPE_BIND_DEPTH_STENCIL, PIPE_BIND_DISPLAY_TARGET, PIPE_BIND_LINEAR, PIPE_BIND_RENDER_TARGET,
+    PIPE_BIND_SCANOUT, PIPE_BIND_SHARED, PIPE_BUFFER, PIPE_FORMAT_S8_UINT,
     PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, PIPE_MAP_DISCARD_RANGE,
-    PIPE_MAP_DISCARD_WHOLE_RESOURCE, PIPE_MAP_PERSISTENT, PIPE_MAP_READ, PIPE_MAP_UNSYNCHRONIZED,
-    PIPE_MAP_WRITE, PIPE_TEXTURE_2D, PIPE_TEXTURE_3D, PIPE_TEXTURE_RECT, PIPE_USAGE_STAGING,
-    nil_Extent4D_Pixels, nil_format, nil_format_supports_color_targets,
+    PIPE_MAP_DISCARD_WHOLE_RESOURCE, PIPE_MAP_PERSISTENT, PIPE_MAP_READ, PIPE_MAP_THREAD_SAFE,
+    PIPE_MAP_UNSYNCHRONIZED, PIPE_MAP_WRITE, PIPE_TEXTURE_2D, PIPE_TEXTURE_3D, PIPE_TEXTURE_RECT,
+    PIPE_USAGE_STAGING, nil_Extent4D_Pixels, nil_format, nil_format_supports_color_targets,
     nil_format_supports_depth_stencil, nil_format_supports_texturing, nil_image, nil_image_init,
     nil_image_init_info, nvrm_mesa_pipe_buffer_create, nvrm_mesa_pipe_resource_reference, pipe_box,
     pipe_context, pipe_resource, pipe_screen, pipe_transfer, u_default_buffer_subdata,
@@ -51,6 +52,7 @@ pub(crate) struct NvrmResource {
     pub(crate) has_modifier: bool,
     pub(crate) recycle: bool,
     pub(crate) separate_zs: bool,
+    pub(crate) compressed: bool,
     pub(crate) domain: Domain,
     pub(crate) modifier: u64,
     pub(crate) plane_offset_b: u32,
@@ -110,6 +112,7 @@ impl NvrmResource {
             has_modifier: false,
             recycle: false,
             separate_zs: false,
+            compressed: false,
             domain: Domain::Gart,
             modifier: DRM_FORMAT_MOD_INVALID,
             plane_offset_b: 0,
@@ -149,6 +152,7 @@ fn alloc_separate_stencil(
     info.format = nil_format {
         p_format: PIPE_FORMAT_S8_UINT,
     };
+    info.usage |= u8::try_from(NIL_IMAGE_USAGE_UNCOMPRESSED_BIT).unwrap_or(0);
     // SAFETY: `screen.info`, `res.stencil_image`, and `info` are valid.
     let s_ok = unsafe {
         nil_image_init(
@@ -158,7 +162,7 @@ fn alloc_separate_stencil(
         )
     };
     let s_bo = if s_ok {
-        bo_alloc_image(screen, &res.stencil_image)
+        bo_alloc_image(screen, &res.stencil_image, false)
     } else {
         None
     };
@@ -172,6 +176,22 @@ fn alloc_separate_stencil(
     };
     res.stencil_bo = stencil_bo;
     true
+}
+
+fn image_allows_vram_compression(
+    screen: &NvrmScreen,
+    templ: &pipe_resource,
+    modifier: u64,
+) -> bool {
+    // Compressible block-linear VRAM for non-exported render targets on Turing+ (and depth
+    // targets on Blackwell+, where NIL uses generic kinds), matching NVK `nvk_image.c:926-944`.
+    screen.info.cls_eng3d >= class::TURING_A
+        && modifier == DRM_FORMAT_MOD_INVALID
+        && (templ.bind
+            & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_LINEAR))
+            == 0
+        && (templ.bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)) != 0
+        && (screen.info.cls_eng3d >= class::BLACKWELL_A || !is_depth_or_stencil(templ.format()))
 }
 
 fn create_tiled_image(
@@ -203,12 +223,16 @@ fn create_tiled_image(
     } else {
         fmt
     };
-    let usage = NIL_IMAGE_USAGE_UNCOMPRESSED_BIT
-        | if target == PIPE_TEXTURE_3D {
-            NIL_IMAGE_USAGE_2D_VIEW_BIT
-        } else {
-            0
-        };
+    let allow_compress = image_allows_vram_compression(screen, templ, modifier);
+    let usage = if allow_compress {
+        0
+    } else {
+        NIL_IMAGE_USAGE_UNCOMPRESSED_BIT
+    } | if target == PIPE_TEXTURE_3D {
+        NIL_IMAGE_USAGE_2D_VIEW_BIT
+    } else {
+        0
+    };
     let mut info = nil_image_init_info {
         dim: image_dim_for_target(target),
         format: nil_format {
@@ -259,10 +283,21 @@ fn create_tiled_image(
         return core::ptr::null_mut();
     }
 
-    let Some(bo) = bo_alloc_image(screen, &res.image) else {
+    let use_compressed = allow_compress && res.image.compressed_pte_kind != 0;
+    if use_compressed {
+        res.image.pte_kind = res.image.compressed_pte_kind;
+        res.image.align_B = res.image.align_B.max(1u32 << 16);
+        res.image.size_B = res
+            .image
+            .size_B
+            .next_multiple_of(u64::from(res.image.align_B));
+    }
+
+    let Some(bo) = bo_alloc_image(screen, &res.image, use_compressed) else {
         return core::ptr::null_mut();
     };
     res.bo = bo;
+    res.compressed = use_compressed;
 
     if res.separate_zs && !alloc_separate_stencil(screen, &mut res, &mut info, fmt) {
         return core::ptr::null_mut();
@@ -705,6 +740,11 @@ fn map_linear_resource(
     // SAFETY: `pres` is a live `NvrmResource` (may populate lazy CPU map for imported linear dma-buf).
     let res_mut = unsafe { NvrmResource::from_pipe_mut(pres) };
     if res_mut.bo.map.is_null() {
+        if (usage & PIPE_MAP_THREAD_SAFE) != 0 {
+            fatal(format_args!(
+                "PIPE_MAP_THREAD_SAFE reached unmapped linear resource (lazy nv_rm_map is not thread-safe)"
+            ));
+        }
         // SAFETY: `ctx.base.screen` is live.
         let screen = unsafe { NvrmScreen::from_pipe(ctx.base.screen) };
         let mut cpu: usize = 0;
@@ -888,6 +928,11 @@ extern "C" fn resource_map_cb(
         };
 
         if target == PIPE_BUFFER && bo_map.is_null() && bo_vram {
+            if (usage & PIPE_MAP_THREAD_SAFE) != 0 {
+                fatal(format_args!(
+                    "PIPE_MAP_THREAD_SAFE reached unmapped VRAM buffer staging path"
+                ));
+            }
             return buffer_map_staging(ctx, pres, usage, &box_, xfer, out);
         }
 
@@ -903,6 +948,11 @@ extern "C" fn resource_map_cb(
 
         if !tiled {
             return map_linear_resource(ctx, pres, usage, &box_, xfer, out);
+        }
+        if (usage & PIPE_MAP_THREAD_SAFE) != 0 {
+            fatal(format_args!(
+                "PIPE_MAP_THREAD_SAFE reached tiled resource staging path"
+            ));
         }
         map_tiled_resource(ctx, pres, level, usage, &box_, xfer, out)
     })

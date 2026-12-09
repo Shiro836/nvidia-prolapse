@@ -3,29 +3,39 @@
 
 use core::ffi::{c_int, c_uint};
 use core::mem::MaybeUninit;
+use core::sync::atomic::Ordering;
 
 use nv_rm_abi::{
-    NvRmAllocation, NvRmMappingId, nv_rm_bind, nv_rm_export, nv_rm_free, nv_rm_import,
+    NV_RM_PLACEMENT_VRAM, NvRmAllocation, NvRmMappingId, nv_rm_alloc, nv_rm_bind, nv_rm_export,
+    nv_rm_free, nv_rm_import, nv_rm_unbind,
 };
 use nv_rm_core::conv::usize_from_u32;
 use nv_rm_core::units::{ByteSize, PAGE_SIZE};
+use nvrm_logic::emit::{CopyRectLayer, CopySide, emit_copy_rect_layer};
+use nvrm_logic::push::SlicePush;
+use nvrm_logic::state::{Domain, image_dim_for_target};
 use nvrm_sys::{
-    NIL_IMAGE_DIM_2D, NIL_IMAGE_USAGE_UNCOMPRESSED_BIT, NIL_MAX_DRM_FORMAT_MODS,
-    PIPE_BIND_DISPLAY_TARGET, PIPE_BIND_RENDER_TARGET, PIPE_BIND_SCANOUT, PIPE_BIND_SHARED,
-    PIPE_BUFFER, PIPE_FORMAT_NONE, PIPE_FORMAT_R8_UNORM, PIPE_FORMAT_R8G8_UNORM,
-    PIPE_FORMAT_R16_UNORM, PIPE_FORMAT_R16G16_UNORM, PIPE_FORMAT_X6Y10_X6U10X6V10_420_UNORM,
-    PIPE_FORMAT_Y8_U8V8_420_UNORM, PIPE_RESOURCE_PARAM_HANDLE_TYPE_FD,
-    PIPE_RESOURCE_PARAM_LAYER_STRIDE, PIPE_RESOURCE_PARAM_MODIFIER, PIPE_RESOURCE_PARAM_NPLANES,
-    PIPE_RESOURCE_PARAM_OFFSET, PIPE_RESOURCE_PARAM_STRIDE, PIPE_TEXTURE_2D, PIPE_TEXTURE_RECT,
+    NIL_IMAGE_DIM_2D, NIL_IMAGE_DIM_3D, NIL_IMAGE_USAGE_2D_VIEW_BIT,
+    NIL_IMAGE_USAGE_UNCOMPRESSED_BIT, NIL_MAX_DRM_FORMAT_MODS, PIPE_BIND_DISPLAY_TARGET,
+    PIPE_BIND_RENDER_TARGET, PIPE_BIND_SCANOUT, PIPE_BIND_SHARED, PIPE_BUFFER, PIPE_FORMAT_NONE,
+    PIPE_FORMAT_R8_UNORM, PIPE_FORMAT_R8G8_UNORM, PIPE_FORMAT_R16_UNORM, PIPE_FORMAT_R16G16_UNORM,
+    PIPE_FORMAT_X6Y10_X6U10X6V10_420_UNORM, PIPE_FORMAT_Y8_U8V8_420_UNORM,
+    PIPE_RESOURCE_PARAM_HANDLE_TYPE_FD, PIPE_RESOURCE_PARAM_LAYER_STRIDE,
+    PIPE_RESOURCE_PARAM_MODIFIER, PIPE_RESOURCE_PARAM_NPLANES, PIPE_RESOURCE_PARAM_OFFSET,
+    PIPE_RESOURCE_PARAM_STRIDE, PIPE_TEXTURE_2D, PIPE_TEXTURE_3D, PIPE_TEXTURE_RECT,
     WINSYS_HANDLE_TYPE_FD, nil_Extent4D_Pixels, nil_drm_format_mods_for_format, nil_format,
     nil_format_supports_color_targets, nil_format_supports_texturing, nil_image, nil_image_init,
-    nil_image_init_info, nil_select_best_drm_format_mod, pipe_context, pipe_format, pipe_resource,
-    pipe_resource_param, pipe_screen, winsys_handle,
+    nil_image_init_info, nil_image_level_extent_px, nil_select_best_drm_format_mod, pipe_context,
+    pipe_format, pipe_resource, pipe_resource_param, pipe_screen, winsys_handle,
 };
 
-use crate::bo::Bo;
+use crate::bo::{Bo, bo_alloc, bo_free, submit_wait, wait_token};
+use crate::context::NvrmContext;
 use crate::diag::{Diag, log_err};
-use crate::format::{is_depth_or_stencil, is_yuv, num_planes, short_name, stride as format_stride};
+use crate::format::{
+    blocksize, is_depth_or_stencil, is_yuv, nblocksx, nblocksy, num_planes, short_name,
+    stride as format_stride,
+};
 use crate::object::into_base_ptr;
 use crate::resource::{NvrmResource, resource_create_modifier};
 use crate::screen::NvrmScreen;
@@ -302,7 +312,8 @@ fn resource_modifier(screen: &NvrmScreen, res: &NvrmResource) -> u64 {
             && t0.x_log2 == rt0.x_log2
             && t0.y_log2 == rt0.y_log2
             && t0.z_log2 == rt0.z_log2;
-        if img.pte_kind == res.image.pte_kind
+        let kind_ok = img.pte_kind == res.image.pte_kind || res.compressed;
+        if kind_ok
             && img.levels[0].row_stride_B == res.image.levels[0].row_stride_B
             && same_tiling
             && img.size_B <= res.bo.size
@@ -330,8 +341,283 @@ fn resource_pitch(res: &NvrmResource) -> u32 {
     }
 }
 
+fn copy_tiled_image_levels_sync(
+    screen: &NvrmScreen,
+    res: &NvrmResource,
+    uncomp_img: &nil_image,
+    dst_va: u64,
+) -> bool {
+    let p = &res.base;
+    let fmt = res.image.format.p_format;
+    let bpp = blocksize(fmt);
+    let is_3d = res.image.dim == NIL_IMAGE_DIM_3D;
+    let total_slices: u32 = (0..res.image.num_levels)
+        .map(|lvl| {
+            if is_3d {
+                // SAFETY: `res.image` is valid and `lvl < num_levels`.
+                unsafe { nil_image_level_extent_px(&raw const res.image, lvl) }.depth
+            } else {
+                u32::from(p.array_size).max(1)
+            }
+        })
+        .sum();
+    let push_bytes = u64::from(total_slices.max(1)) * 40 * 4;
+    let push_size = push_bytes.next_multiple_of(PAGE_SIZE.get());
+    let Some(mut push_bo) = bo_alloc(screen, push_size, Domain::Gart) else {
+        return false;
+    };
+    let push_dw = usize::try_from(push_size / 4).unwrap_or(0);
+    // SAFETY: `push_bo.map` is page-aligned and holds `push_size` bytes.
+    let buf = unsafe { core::slice::from_raw_parts_mut(push_bo.map.cast::<u32>(), push_dw) };
+    let mut push = SlicePush::new(buf);
+    for lvl in 0..res.image.num_levels {
+        // SAFETY: `res.image` is valid and `lvl < num_levels`.
+        let lext = unsafe { nil_image_level_extent_px(&raw const res.image, lvl) };
+        let w_el = nblocksx(fmt, lext.width);
+        let h_el = nblocksy(fmt, lext.height);
+        let depth = if is_3d {
+            lext.depth
+        } else {
+            u32::from(p.array_size).max(1)
+        };
+        let src_l = &res.image.levels[usize_from_u32(lvl)];
+        let dst_l = &uncomp_img.levels[usize_from_u32(lvl)];
+        let src_side = CopySide {
+            base_addr: res.bo.va + src_l.offset_B,
+            is_3d,
+            off_x_el: 0,
+            off_y_el: 0,
+            off_z: 0,
+            off_a: 0,
+            ext_w_el: src_l.row_stride_B / bpp,
+            ext_h_el: h_el,
+            ext_d: if is_3d { lext.depth } else { 1 },
+            bpp,
+            row_stride: src_l.row_stride_B,
+            array_stride: res.image.array_stride_B,
+            gob_type: src_l.tiling.gob_type,
+            tile_y_log2: src_l.tiling.y_log2,
+            tile_z_log2: src_l.tiling.z_log2,
+        };
+        let dst_side = CopySide {
+            base_addr: dst_va + dst_l.offset_B,
+            is_3d,
+            off_x_el: 0,
+            off_y_el: 0,
+            off_z: 0,
+            off_a: 0,
+            ext_w_el: dst_l.row_stride_B / bpp,
+            ext_h_el: h_el,
+            ext_d: if is_3d { lext.depth } else { 1 },
+            bpp,
+            row_stride: dst_l.row_stride_B,
+            array_stride: uncomp_img.array_stride_B,
+            gob_type: dst_l.tiling.gob_type,
+            tile_y_log2: dst_l.tiling.y_log2,
+            tile_z_log2: dst_l.tiling.z_log2,
+        };
+        for z in 0..depth {
+            let req = CopyRectLayer {
+                cls_copy: screen.info.cls_copy,
+                src: &src_side,
+                dst: &dst_side,
+                width_el: w_el,
+                height_el: h_el,
+                layer: z,
+                remap: None,
+            };
+            if emit_copy_rect_layer(&mut push, &req).is_none() {
+                bo_free(screen, &mut push_bo);
+                return false;
+            }
+        }
+    }
+    let size_b = u32::try_from(push.len() * 4).unwrap_or(u32::MAX);
+    let ok = submit_wait(screen, push_bo.va, size_b).is_some();
+    bo_free(screen, &mut push_bo);
+    ok
+}
+
+fn build_uncompressed_nil_image(screen: &NvrmScreen, res: &NvrmResource) -> Option<nil_image> {
+    let p = &res.base;
+    let target = p.target();
+    let usage = NIL_IMAGE_USAGE_UNCOMPRESSED_BIT
+        | if target == PIPE_TEXTURE_3D {
+            NIL_IMAGE_USAGE_2D_VIEW_BIT
+        } else {
+            0
+        };
+    let info = nil_image_init_info {
+        dim: image_dim_for_target(target),
+        format: nil_format {
+            p_format: res.image.format.p_format,
+        },
+        extent_px: nil_Extent4D_Pixels {
+            width: p.width0,
+            height: p.height0,
+            depth: u32::from(p.depth0),
+            array_len: u32::from(p.array_size),
+        },
+        levels: u32::from(p.last_level) + 1,
+        samples: u32::from(p.nr_samples).max(1),
+        usage: u8::try_from(usage).unwrap_or(0),
+        modifier: DRM_FORMAT_MOD_INVALID,
+        explicit_row_stride_B: 0,
+        max_alignment_B: 0,
+    };
+    let mut uncomp = MaybeUninit::<nil_image>::zeroed();
+    // SAFETY: `screen.info` and `info` are valid; `uncomp` is writable output.
+    if !unsafe { nil_image_init(&raw const screen.info, uncomp.as_mut_ptr(), &raw const info) } {
+        return None;
+    }
+    // SAFETY: `nil_image_init` succeeded and initialized `uncomp`.
+    Some(unsafe { uncomp.assume_init() })
+}
+
+fn rebind_uncompressed_backing(
+    screen: &NvrmScreen,
+    res: &mut NvrmResource,
+    new_mem: nv_rm_abi::NvRmMemoryId,
+    pte_kind: u8,
+) -> bool {
+    let old_mem = res.bo.mem;
+    // SAFETY: all GPU work referencing `res.bo.va` completed before this unbind.
+    let unbind_status = unsafe { nv_rm_unbind(screen.rm, res.bo.mapping) };
+    if unbind_status != 0 {
+        log_err(format_args!(
+            "decompress_resource_in_place: nv_rm_unbind failed: {unbind_status}"
+        ));
+        // SAFETY: freeing unused `new_mem`.
+        let _: i32 = unsafe { nv_rm_free(screen.rm, new_mem) };
+        return false;
+    }
+    let mut new_mapping = NvRmMappingId::default();
+    // SAFETY: `res.bo.va` is still owned by `res` and freshly unbound.
+    let bind_status = unsafe {
+        nv_rm_bind(
+            screen.rm,
+            new_mem,
+            0,
+            res.bo.size,
+            res.bo.va,
+            u32::from(pte_kind),
+            &raw mut new_mapping,
+        )
+    };
+    if bind_status != 0 {
+        log_err(format_args!(
+            "decompress_resource_in_place: rebind at 0x{:x} failed: {bind_status}",
+            res.bo.va
+        ));
+        // SAFETY: freeing unused `new_mem`.
+        let _: i32 = unsafe { nv_rm_free(screen.rm, new_mem) };
+        return false;
+    }
+    // SAFETY: `old_mem` is unbound and no GPU work references it.
+    let _: i32 = unsafe { nv_rm_free(screen.rm, old_mem) };
+    res.bo.mem = new_mem;
+    res.bo.mapping = new_mapping;
+    res.image.pte_kind = pte_kind;
+    res.compressed = false;
+    true
+}
+
+/// Decompresses a compressible VRAM image in place while keeping its GPU VA unchanged so
+/// existing sampler/image TIC descriptors remain valid after dma-buf export.
+pub(crate) fn decompress_resource_in_place(
+    screen: &NvrmScreen,
+    pctx: *mut pipe_context,
+    res: &mut NvrmResource,
+) -> bool {
+    if !res.compressed || !res.tiled {
+        return true;
+    }
+    if !pctx.is_null() {
+        // SAFETY: `pctx` is a live `NvrmContext`.
+        let ctx = unsafe { NvrmContext::from_pipe_mut(pctx) };
+        ctx.flush_self(core::ptr::null_mut(), 0);
+        if !wait_token(screen, ctx.last_token) {
+            return false;
+        }
+    }
+    if !wait_token(screen, res.last_token.load(Ordering::Acquire)) {
+        return false;
+    }
+    let Some(uncomp_img) = build_uncompressed_nil_image(screen, res) else {
+        return false;
+    };
+
+    let size = res.bo.size;
+    let align = u64::from(uncomp_img.align_B).max(1u64 << 16);
+    let mut alloc = NvRmAllocation::default();
+    // SAFETY: `screen.rm` is a live RM device.
+    let status = unsafe {
+        nv_rm_alloc(
+            screen.rm,
+            size,
+            align,
+            NV_RM_PLACEMENT_VRAM,
+            0,
+            0,
+            &raw mut alloc,
+        )
+    };
+    if status != 0 {
+        log_err(format_args!(
+            "decompress_resource_in_place: nv_rm_alloc({size}) failed: {status}"
+        ));
+        return false;
+    }
+
+    let tmp_va = screen
+        .va_heap
+        .lock()
+        .map_or(0, |mut h| h.alloc(size, align));
+    if tmp_va == 0 {
+        // SAFETY: freeing freshly allocated `alloc.id`.
+        let _: i32 = unsafe { nv_rm_free(screen.rm, alloc.id) };
+        return false;
+    }
+    let mut tmp_mapping = NvRmMappingId::default();
+    // SAFETY: `alloc.id` is live; `tmp_va` is exclusively reserved.
+    let status = unsafe {
+        nv_rm_bind(
+            screen.rm,
+            alloc.id,
+            0,
+            size,
+            tmp_va,
+            u32::from(uncomp_img.pte_kind),
+            &raw mut tmp_mapping,
+        )
+    };
+    if status != 0 {
+        if let Ok(mut heap) = screen.va_heap.lock() {
+            heap.free(tmp_va, size);
+        }
+        // SAFETY: freeing freshly allocated `alloc.id`.
+        let _: i32 = unsafe { nv_rm_free(screen.rm, alloc.id) };
+        return false;
+    }
+
+    let copy_ok = copy_tiled_image_levels_sync(screen, res, &uncomp_img, tmp_va);
+    // SAFETY: `copy_tiled_image_levels_sync` drained or aborted before unbinding `tmp_va`.
+    let _: i32 = unsafe { nv_rm_unbind(screen.rm, tmp_mapping) };
+    if let Ok(mut heap) = screen.va_heap.lock() {
+        heap.free(tmp_va, size);
+    }
+    if !copy_ok {
+        // SAFETY: freeing freshly allocated `alloc.id`.
+        let _: i32 = unsafe { nv_rm_free(screen.rm, alloc.id) };
+        return false;
+    }
+
+    rebind_uncompressed_backing(screen, res, alloc.id, uncomp_img.pte_kind)
+}
+
 fn resource_get_handle_inner(
     screen: &NvrmScreen,
+    pctx: *mut pipe_context,
     res: &mut NvrmResource,
     whandle: &mut winsys_handle,
 ) -> bool {
@@ -354,6 +640,9 @@ fn resource_get_handle_inner(
             "resource_get_handle: plane {} / separate Z/S export",
             whandle.plane
         ));
+        return false;
+    }
+    if res.compressed && !decompress_resource_in_place(screen, pctx, res) {
         return false;
     }
     let modifier = resource_modifier(screen, res);
@@ -381,7 +670,7 @@ fn resource_get_handle_inner(
 
 extern "C" fn resource_get_handle_cb(
     pscreen: *mut pipe_screen,
-    _pctx: *mut pipe_context,
+    pctx: *mut pipe_context,
     pres: *mut pipe_resource,
     whandle: *mut winsys_handle,
     _usage: c_uint,
@@ -400,14 +689,14 @@ extern "C" fn resource_get_handle_cb(
             let res = unsafe { NvrmResource::from_pipe_mut(pres) };
             // SAFETY: `whandle` is a valid winsys handle.
             let wh = unsafe { &mut *whandle };
-            resource_get_handle_inner(screen, res, wh)
+            resource_get_handle_inner(screen, pctx, res, wh)
         },
     )
 }
 
 extern "C" fn resource_get_param_cb(
     pscreen: *mut pipe_screen,
-    _pctx: *mut pipe_context,
+    pctx: *mut pipe_context,
     pres: *mut pipe_resource,
     plane: c_uint,
     _layer: c_uint,
@@ -451,7 +740,7 @@ extern "C" fn resource_get_param_cb(
                     let mut wh = unsafe { MaybeUninit::<winsys_handle>::zeroed().assume_init() };
                     wh.type_ = WINSYS_HANDLE_TYPE_FD;
                     wh.plane = plane;
-                    if !resource_get_handle_inner(screen, res, &mut wh) {
+                    if !resource_get_handle_inner(screen, pctx, res, &mut wh) {
                         return false;
                     }
                     u64::from(wh.handle)

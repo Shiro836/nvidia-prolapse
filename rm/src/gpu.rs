@@ -1119,8 +1119,18 @@ pub(crate) struct QueueShared {
     native64: bool,
     sequence: AtomicU64,
     lost: AtomicBool,
+    stopped: AtomicBool,
 }
 impl QueueShared {
+    /// Highest submission sequence issued on this queue (published before
+    /// every doorbell).
+    pub(crate) fn last_token(&self) -> FenceValue {
+        FenceValue::new(self.sequence.load(Ordering::Acquire))
+    }
+    /// Refuse further submissions on this queue without taking the queue lock.
+    pub(crate) fn stop_submissions(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
     /// Completed private retirement value (sem32 reconstructed against the
     /// maximum issued sequence, published before every doorbell).
     pub(crate) fn completed(&self) -> Result<FenceValue> {
@@ -1283,14 +1293,19 @@ fn prefix_methods(
     Ok(())
 }
 
-/// Visibility + signal releases for a batch (empty signal list: visibility only).
+/// Visibility + signal releases for a batch. When `need_visibility` is false
+/// (no command buffers in the batch, pure sync wait/signal), skip the engine
+/// WFI + sysmembar because this batch performs no GPU memory writes.
 fn signal_methods(
     words: &mut Vec<u32>,
     channel: u32,
     native64: bool,
     signals: &[SemaphoreOp],
+    need_visibility: bool,
 ) -> Result<()> {
-    host_visibility(words, channel)?;
+    if need_visibility {
+        host_visibility(words, channel)?;
+    }
     for op in signals {
         encode_op(words, channel, native64, *op)?;
     }
@@ -1334,7 +1349,7 @@ fn completion_tail(
         .map(SemaphoreOp::ReleaseBinary)
         .into_iter()
         .collect();
-    signal_methods(&mut words, channel, native64, &signals)?;
+    signal_methods(&mut words, channel, native64, &signals, true)?;
     final_methods(
         &mut words,
         channel,
@@ -1435,7 +1450,11 @@ impl SubmissionLedger {
             slot,
         });
     }
-    fn retire(&mut self, completed: u64) -> Result<()> {
+    fn retire(
+        &mut self,
+        completed: u64,
+        retired_overflow: &mut Vec<(rm::Mapping, GpuMapping)>,
+    ) -> Result<()> {
         if completed > self.sequence || completed < self.retired {
             return Err(ChannelError::Timeline {
                 reason: "GPU completion outside issued timeline",
@@ -1456,7 +1475,9 @@ impl SubmissionLedger {
             .front()
             .is_some_and(|(token, _, _)| *token <= self.retired)
         {
-            self.overflow.pop_front();
+            if let Some((_, cpu, gpu)) = self.overflow.pop_front() {
+                retired_overflow.push((cpu, gpu));
+            }
         }
         Ok(())
     }
@@ -1825,6 +1846,7 @@ impl Queue {
             native64: completion.native64(),
             sequence: AtomicU64::new(0),
             lost: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
         });
         let cached_sysmem = device.supports_cached_sysmem()?;
         Ok(Self {
@@ -1972,9 +1994,13 @@ impl Queue {
         self.mark_lost();
     }
     /// SYS-memory-only retirement: pops retired batches, frees their ring
-    /// entries, overflow segments and semaphore-slot references. Amortized on
-    /// the submitting caller (stock retires temporaries at end of submit too).
-    pub(crate) fn retire_completion(&mut self) -> Result<()> {
+    /// entries and semaphore-slot references, and appends any retired overflow
+    /// segments to `retired_overflow` so the caller can drop their RM objects
+    /// under the device lock.
+    pub(crate) fn retire_completion_into(
+        &mut self,
+        retired_overflow: &mut Vec<(rm::Mapping, GpuMapping)>,
+    ) -> Result<()> {
         if self.lost {
             return Err(ChannelError::Lost {
                 operation: "retire completed batches",
@@ -1995,20 +2021,12 @@ impl Queue {
             }
             .into());
         }
-        if let Err(e) = self.ledger.retire(completed.get()) {
+        if let Err(e) = self.ledger.retire(completed.get(), retired_overflow) {
             self.mark_lost();
             return Err(e);
         }
         self.held.release_through(self.ledger.retired);
-        crate::platform::device_full_barrier();
         Ok(())
-    }
-    /// Refuse further submissions on this channel (device loss). CPU state
-    /// only: like stock (580 G b78280, 615 vkDestroyDevice), no TSG/channel
-    /// schedule-off, preempt or disable control is ever sent; RM frees the
-    /// channel directly when it is dropped.
-    pub(crate) fn stop_submissions(&mut self) {
-        self.stopped = true;
     }
     /// A sync_file that signals when `token` completes on this channel.
     ///
@@ -2033,23 +2051,16 @@ impl Queue {
         unsafe { self.completion.context_fence(drm_fd, token) }
     }
     /// Write `words` into a dedicated retained SYS segment (rare overflow).
-    fn overflow_segment(
-        &mut self,
+    pub(crate) fn allocate_overflow_segment(
+        device: &Rc<Device>,
         space: &AddressSpace,
         words: &[u32],
     ) -> Result<(rm::Mapping, GpuMapping)> {
         let bytes = (words.len() * 4).next_multiple_of(4096);
-        let mem = self
-            .subcontext
-            .tsg
-            .object
-            .device
-            .allocate_aligned(bytes, 4096, false, true)?;
+        let mem = device.allocate_aligned(bytes, 4096, false, true)?;
         let mut cpu = mem.map()?;
         let gpu = space.map(&mem)?;
-        for (i, word) in words.iter().enumerate() {
-            cpu.write_u32(i * 4, *word)?;
-        }
+        cpu.write_u32_slice(0, words)?;
         if gpu
             .address()
             .checked_add(ByteSize::new(u64_from_usize(bytes)))
@@ -2069,8 +2080,7 @@ impl Queue {
             | ((u64_from_usize(bytes) / 4) << 42)
             | (1 << 41)
             | if sync_wait { 1 << 63 } else { 0 };
-        self.ring.write_u32(self.put * 8, low_u32(entry))?;
-        self.ring.write_u32(self.put * 8 + 4, high_u32(entry))?;
+        self.ring.write_u64(self.put * 8, entry)?;
         self.put = (self.put + 1) % QUEUE_ENTRIES;
         Ok(())
     }
@@ -2090,7 +2100,36 @@ impl Queue {
         held: &[Slot],
         before_kick: impl FnOnce(u64) -> Result<()>,
     ) -> Result<SubmitStatus> {
-        if self.stopped {
+        let device = Rc::clone(&self.subcontext.tsg.object.device);
+        let mut retired = Vec::new();
+        self.submit_with_overflow(
+            pushes,
+            waits,
+            signals,
+            held,
+            before_kick,
+            &mut |words| Self::allocate_overflow_segment(&device, space, words),
+            &mut retired,
+        )
+    }
+    /// Same as [`Self::submit`], but delegates rare overflow segment
+    /// allocation to `allocate_overflow` and collects retired overflow
+    /// segments into `retired_overflow`, so the common path never touches
+    /// `Device`/`AddressSpace` `Rc` refcounts and can run without the device
+    /// lock.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_with_overflow(
+        &mut self,
+        pushes: &[Push],
+        waits: &[SemaphoreOp],
+        signals: &[SemaphoreOp],
+        held: &[Slot],
+        before_kick: impl FnOnce(u64) -> Result<()>,
+        allocate_overflow: &mut impl FnMut(&[u32]) -> Result<(rm::Mapping, GpuMapping)>,
+        retired_overflow: &mut Vec<(rm::Mapping, GpuMapping)>,
+    ) -> Result<SubmitStatus> {
+        if self.stopped || self.shared.stopped.load(Ordering::Acquire) {
+            self.stopped = true;
             return Err(ChannelError::Stopped.into());
         }
         if pushes.len() > 1000
@@ -2125,15 +2164,15 @@ impl Queue {
                 .into());
             }
         }
-        self.retire_completion()?;
+        self.retire_completion_into(retired_overflow)?;
         let mut scratch = std::mem::take(&mut self.scratch);
         let result = self.submit_encoded(
             pushes,
-            space,
             waits,
             signals,
             held,
             before_kick,
+            allocate_overflow,
             &mut scratch,
         );
         self.scratch = scratch;
@@ -2146,11 +2185,11 @@ impl Queue {
     fn submit_encoded(
         &mut self,
         pushes: &[Push],
-        space: &AddressSpace,
         waits: &[SemaphoreOp],
         signals: &[SemaphoreOp],
         held: &[Slot],
         before_kick: impl FnOnce(u64) -> Result<()>,
+        allocate_overflow: &mut impl FnMut(&[u32]) -> Result<(rm::Mapping, GpuMapping)>,
         scratch: &mut Scratch,
     ) -> Result<SubmitStatus> {
         let native64 = self.completion.native64();
@@ -2165,7 +2204,7 @@ impl Queue {
             waits,
             self.cached_sysmem && !pushes.is_empty(),
         )?;
-        if self.compute_only {
+        if self.compute_only && !pushes.is_empty() {
             // A channel with the compute class alone completes a batch the
             // way the proprietary driver completes its compute queue's
             // (615.78.08: compute-class WAIT_FOR_IDLE before the completion
@@ -2183,6 +2222,7 @@ impl Queue {
             self.channel_class,
             slot_native64,
             signals,
+            !pushes.is_empty(),
         )?;
         if let Some(t) = self.timing.as_ref() {
             // Perf capture: SEM_EXECUTE RELEASE | RELEASE_TIMESTAMP (bit 25),
@@ -2228,7 +2268,7 @@ impl Queue {
         };
         let base = slot * TAIL_STRIDE;
         let prefix_segment = if !scratch.prefix.is_empty() && !prefix_inline {
-            Some(self.overflow_segment(space, &scratch.prefix)?)
+            Some(allocate_overflow(&scratch.prefix)?)
         } else {
             None
         };
@@ -2236,7 +2276,7 @@ impl Queue {
             scratch.tail.extend_from_slice(&scratch.signals);
             None
         } else {
-            Some(self.overflow_segment(space, &scratch.signals)?)
+            Some(allocate_overflow(&scratch.signals)?)
         };
         final_methods(
             &mut scratch.tail,
@@ -2248,13 +2288,10 @@ impl Queue {
         )?;
         let tail_offset = completion_tail_offset(scratch.tail.len())?;
         if prefix_inline {
-            for (i, word) in scratch.prefix.iter().enumerate() {
-                self.tail.write_u32(base + i * 4, *word)?;
-            }
+            self.tail.write_u32_slice(base, &scratch.prefix)?;
         }
-        for (i, word) in scratch.tail.iter().enumerate() {
-            self.tail.write_u32(base + tail_offset + i * 4, *word)?;
-        }
+        self.tail
+            .write_u32_slice(base + tail_offset, &scratch.tail)?;
         // Accepted from here on (Full was the last non-error outcome).
         before_kick(token)?;
         // Publish the sem32 high-word tracker and the waiter-visible sequence
@@ -2454,7 +2491,8 @@ mod async_queue_tests {
         );
         assert_eq!(ledger.sequence, 0xffff_fffe);
         assert_eq!(ledger.used_entries, 3);
-        ledger.retire(0xffff_fffe).unwrap();
+        let mut retired = Vec::new();
+        ledger.retire(0xffff_fffe, &mut retired).unwrap();
         assert_eq!(
             ledger.prepare_for_mode(2, 3, false).unwrap(),
             Ok((0x1_0000_0002, 0))
@@ -2467,24 +2505,26 @@ mod async_queue_tests {
     #[test]
     fn imported_dependency_milestones_do_not_retire_storage() {
         let mut l = SubmissionLedger::default();
+        let mut retired = Vec::new();
         let (token, slot) = l.prepare(19, 3).unwrap().unwrap();
         assert_eq!(token, 4);
         l.commit(token, 19, slot);
         for value in 0..4 {
-            l.retire(value).unwrap();
+            l.retire(value, &mut retired).unwrap();
             assert_eq!(l.used_entries, 19);
             assert_eq!(l.retired, 0);
         }
-        l.retire(4).unwrap();
+        l.retire(4, &mut retired).unwrap();
         assert_eq!(l.used_entries, 0);
         assert_eq!(l.retired, 4);
-        assert!(l.retire(5).is_err());
-        assert!(l.retire(3).is_err());
+        assert!(l.retire(5, &mut retired).is_err());
+        assert!(l.retire(3, &mut retired).is_err());
     }
     #[test]
     fn full_ring_returns_oldest_without_mutation_and_wraps_without_aliases() {
         use std::collections::HashSet;
         let mut l = SubmissionLedger::default();
+        let mut retired = Vec::new();
         let mut live = HashSet::new();
         for _ in 0..1023 {
             let (token, slot) = l.prepare(1, 0).unwrap().unwrap();
@@ -2498,25 +2538,26 @@ mod async_queue_tests {
             assert_eq!(l.prepare(1, 0).unwrap(), Err(old));
             assert_eq!(l.sequence, seq);
             assert_eq!(l.used_entries, 1023);
-            l.retire(old).unwrap();
+            l.retire(old, &mut retired).unwrap();
             assert!(live.remove(&old_slot));
             let (token, slot) = l.prepare(1, 0).unwrap().unwrap();
             assert!(live.insert(slot), "live tail overwritten after ring wrap");
             l.commit(token, 1, slot);
         }
-        l.retire(l.sequence).unwrap();
+        l.retire(l.sequence, &mut retired).unwrap();
         assert_eq!(l.used_entries, 0);
         assert!(l.pending.is_empty());
     }
     #[test]
     fn batch_credit_and_u64_exhaustion_are_checked_before_commit() {
         let mut l = SubmissionLedger::default();
+        let mut retired = Vec::new();
         let (token, slot) = l.prepare(1002, 1024).unwrap().unwrap();
         l.commit(token, 1002, slot);
         assert!(l.prepare(21, 0).unwrap().is_ok());
         assert_eq!(l.prepare(22, 0).unwrap(), Err(token));
         assert!(l.prepare(1024, 0).is_err());
-        l.retire(token).unwrap();
+        l.retire(token, &mut retired).unwrap();
         l.sequence = u64::MAX - 1;
         assert!(l.prepare(2, 1).is_err());
         assert!(l.pending.is_empty());

@@ -12,13 +12,22 @@
 //!
 //! Ownership model:
 //! * `Core` (Arc, Send+Sync): loss flag, slot pool addresses, the waiter group,
-//!   the watcher, the shared-payload broadcast port and the device RM event
+//!   the watcher, the shared-payload broadcast port, the plain-data RM control
+//!   port (for lock-free timestamp/perf-boost controls), and the device RM event
 //!   descriptor numbers. Plain data and atomics only.
+//! * `queues` (leaf RwLock of per-queue `Arc<QueueEntry>`): each queue holds
+//!   its lock-free `Arc<QueueShared>` (used by `nv_rm_poll`/`nv_rm_wait` without
+//!   locking the queue or `Inner`) and its own per-queue `Mutex<ConfinedQueue>`
+//!   so submissions on a queue never contend with memory/VA/reclaim operations
+//!   or with submissions on other queues.
 //! * `Inner` (behind one Mutex): every Rc/RefCell RM owner (client, device,
-//!   address space, channels, buffers, mappings, event sources, pool pages).
-//!   See `Confined` for the Send argument. Lock order: Inner -> SyncObj state
-//!   -> {Shared local, slot free list, watcher state, waiter condvar}. Nothing
-//!   blocks on GPU progress or a foreign fence while holding Inner.
+//!   address space, buffers, mappings, event sources, pool pages, reclaim).
+//!   See `Confined` and `ConfinedQueue` for the Send arguments.
+//!   Lock order: `QueueEntry::state` -> `Inner` -> `SyncObj::state`
+//!   -> {Shared local, slot free list, watcher state, waiter condvar};
+//!   `Bridge::queues` is a leaf RwLock held only for O(1) slot lookup/update.
+//!   Nothing blocks on GPU progress or a foreign fence while holding any lock,
+//!   and C VA-release callbacks run outside `Inner`.
 //! * Sync payloads (`SyncObj`, Arc): the C id is the raw Arc pointer; their
 //!   mapped slots are read/written without Inner.
 use crate::diag::diag;
@@ -28,8 +37,8 @@ use crate::{
     gpu::{AddressSpace, GpuMapping, Push, Queue, QueueShared, SemaphoreOp, SubmitStatus},
     reclaim::Reclaim,
     rm::{
-        ByteSize, Client, Device, Error, FenceValue, GpuVa, Mapping, Memory, Result, SyncError,
-        WaitError,
+        ByteSize, Client, ControlPort, Device, Error, FenceValue, GpuVa, Mapping, Memory, Result,
+        RmHandle, SyncError, WaitError,
     },
     slots::{PAGE_BYTES, Slot, SlotPool, TimelineView},
     syncobj::{Foreign, Shared, SignalPlan, SyncObj, WaitPlan},
@@ -48,7 +57,7 @@ use std::{
     os::fd::{AsRawFd, OwnedFd, RawFd},
     rc::Rc,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -72,6 +81,20 @@ pub(crate) struct Core {
     epoch: Instant,
     /// (HOST completion, channel RC) RM OS-event descriptors, owned by Inner.
     devices: (RawFd, RawFd),
+    /// Borrowed control port + subdevice handle (owned by Inner's Client/Device,
+    /// valid until Bridge::drop tears down Inner) for lock-free timestamp and
+    /// opt-in PERF_BOOST controls.
+    control_port: ControlPort,
+    subdevice: RmHandle,
+    /// Opt-in `NV_RM_PERF_BOOST=1` P0 clock floor state (disabled permanently
+    /// if the kernel/RM refuses the control).
+    perf_boost_enabled: AtomicBool,
+    /// Nanoseconds since `epoch` of the last PERF_BOOST refresh.
+    last_perf_boost: AtomicU64,
+    /// Late perf-capture probing state so submit never locks Inner while
+    /// capture is disarmed.
+    capture_refused: AtomicBool,
+    last_capture_probe: AtomicU64,
 }
 impl Core {
     /// Device-free core over a CPU slot pool for watcher and waiter tests:
@@ -89,6 +112,12 @@ impl Core {
             reclaim_pending: AtomicUsize::new(0),
             epoch: Instant::now(),
             devices: (-1, -1),
+            control_port: ControlPort::detached(),
+            subdevice: RmHandle::default(),
+            perf_boost_enabled: AtomicBool::new(false),
+            last_perf_boost: AtomicU64::new(0),
+            capture_refused: AtomicBool::new(true),
+            last_capture_probe: AtomicU64::new(0),
         }))
     }
     pub(crate) fn is_lost(&self) -> bool {
@@ -127,6 +156,63 @@ impl Core {
                 .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
     }
+    /// Claim the late-capture probe slot once per `capture::ARM_POLL`.
+    fn capture_probe_due(&self) -> bool {
+        let period = u64::try_from(crate::capture::ARM_POLL.as_nanos()).unwrap_or(u64::MAX);
+        let now = u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let last = self.last_capture_probe.load(Ordering::Relaxed);
+        (last == 0 || now.saturating_sub(last) >= period)
+            && self
+                .last_capture_probe
+                .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+    }
+    /// Opt-in P0 clock floor via `NV2080_CTRL_CMD_PERF_BOOST` (`0x2080200a`):
+    /// refreshes a bounded 5 s boost vote at most once every 3 s while active
+    /// submissions arrive, preventing GPU downclock jitter on bursty games.
+    fn refresh_perf_boost(&self, force: bool) {
+        if !self.perf_boost_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let last = self.last_perf_boost.load(Ordering::Relaxed);
+        if !force && last != 0 && now.saturating_sub(last) < 3_000_000_000 {
+            return;
+        }
+        if self
+            .last_perf_boost
+            .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let mut boost = abi::PerfBoost {
+            flags: 2, // NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX
+            duration: 5,
+        };
+        if let Err(error) = self
+            .control_port
+            .control(self.subdevice, 0x2080200a, &mut boost)
+        {
+            diag!("nvk Rust RM: PERF_BOOST disabled after RM error: {error}");
+            self.perf_boost_enabled.store(false, Ordering::Relaxed);
+        }
+    }
+    fn clear_perf_boost(&self) {
+        if !self.perf_boost_enabled.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let mut clear = abi::PerfBoost {
+            flags: 0, // NV2080_CTRL_PERF_BOOST_FLAGS_CMD_CLEAR
+            duration: 0,
+        };
+        if let Err(error) = self
+            .control_port
+            .control(self.subdevice, 0x2080200a, &mut clear)
+        {
+            diag!("nvk Rust RM: PERF_BOOST clear failed: {error}");
+        }
+    }
 }
 
 struct Buffer {
@@ -134,11 +220,32 @@ struct Buffer {
     memory: Rc<Memory>,
 }
 /// Deferred groups reclaimed per backend call at most (except at close).
-const RECLAIM_BUDGET: usize = 64;
+const RECLAIM_BUDGET: usize = 16;
 /// C callback returning a VA range to the caller's heap (nv_rm.h
 /// NvRmVaRelease). Called at most once, after RM unmapped the range.
 pub(crate) type VaRelease =
     Option<unsafe extern "C" fn(data: *mut c_void, address: u64, size: u64)>;
+/// VA callback deferred until `Bridge.inner` is released (RUST.md §8: never
+/// hold an internal mutex across a call back into C).
+pub(super) struct PendingVaRelease {
+    address: u64,
+    size: u64,
+    release: unsafe extern "C" fn(*mut c_void, u64, u64),
+    data: *mut c_void,
+}
+impl PendingVaRelease {
+    fn invoke(self) {
+        // SAFETY: nv_rm_va_free's contract: `release(data, ..)` is valid until
+        // nv_rm_close returns and takes only the caller's VA-heap lock (never
+        // held across backend calls).
+        unsafe { (self.release)(self.data, self.address, self.size) };
+    }
+}
+pub(super) fn invoke_va_releases(releases: Vec<PendingVaRelease>) {
+    for release in releases {
+        release.invoke();
+    }
+}
 /// One deferred free (reclaim.rs). Items of a group run in order: the RM
 /// unmaps first, then memory objects (a mapping holds its memory alive until
 /// it is unmapped anyway), then the VA range is handed back to C.
@@ -182,11 +289,48 @@ enum Action {
     SharedPoint(Arc<Shared>, u64, Slot),
 }
 
-/// Rc-graph RM state. Field order is teardown order: channels first (their
-/// held slot references last within each queue), then event listeners, pool
-/// pages, the address space and finally the device/client.
+/// Per-queue submission state protected by `QueueEntry::state`.
+struct QueueState {
+    queue: Option<Queue>,
+    scratch: SubmitScratch,
+}
+/// One queue's submission state, movable between threads under its own mutex.
+struct ConfinedQueue(QueueState);
+// SAFETY: every Rc/Cell/RefCell inside `Queue` belongs to `Bridge.inner`'s
+// RM object graph. `QueueState` is accessed under its per-queue mutex, and
+// every operation that clones, drops, or mutates an `Rc<Device>` / `Rc<Object>`
+// / `Device` Cell (creation, overflow segment allocation/drop, context-fence
+// creation, timing enable, teardown) also holds `Bridge.inner`. The lock-free
+// fast submit path only reads/writes mapped ring/tail/userd/doorbell memory,
+// `Arc<SlotPool>`, `Arc<QueueShared>`, and queue-owned `Vec`/`VecDeque`
+// buffers, never modifying any `Rc` reference count or `Device` interior
+// mutability. `QueueEntry` is therefore safe to move between threads behind
+// its mutex.
+unsafe impl Send for ConfinedQueue {}
+
+/// One live context's lock-free retirement view plus its per-queue submit lock.
+pub(super) struct QueueEntry {
+    pub(super) shared: Arc<QueueShared>,
+    state: Mutex<ConfinedQueue>,
+}
+impl QueueEntry {
+    fn lock(&self) -> Result<MutexGuard<'_, ConfinedQueue>> {
+        self.state.lock().map_err(|error| {
+            Error::DeviceLost(format!(
+                "queue state lock: {error} (a thread panicked while holding it)"
+            ))
+        })
+    }
+}
+
+/// Rc-graph RM state. Field order is teardown order: event listeners, pool
+/// pages, the address space and finally the device/client. Channels live in
+/// `Bridge::queues` and are explicitly dropped under `Inner` in `Bridge::drop`
+/// before `Inner` drops.
 struct Inner {
-    queues: Vec<Option<Queue>>,
+    /// Lock-free mirror of live queues' retirement views so `reclaim_begin`
+    /// and `reclaim_locked` never take `Bridge::queues` while holding `Inner`.
+    queue_shareds: Vec<Option<Arc<QueueShared>>>,
     export_queue: Option<u64>,
     maps: HashMap<u64, GpuMapping>,
     buffers: HashMap<u64, Buffer>,
@@ -204,16 +348,10 @@ struct Inner {
     pages: Vec<PoolPage>,
     space: AddressSpace,
     device: Rc<Device>,
-    scratch: SubmitScratch,
     next: u64,
     loss_handled: bool,
     /// Perf capture (capture.rs); None unless configured for this process.
     capture: Option<crate::capture::Capture>,
-    /// Late arming (capture.rs `ARM_POLL`): when the configuration was absent
-    /// at open, the last time submit looked for it again.
-    capture_probe: Option<Instant>,
-    /// A late arm was refused (a context without timestamps): no more probes.
-    capture_refused: bool,
     /// Capture device tag (PCI bus/slot), as at open.
     capture_tag: usize,
     /// Per context (same index as `queues`): the engine mask it was created
@@ -229,17 +367,17 @@ struct Confined(Inner);
 // SAFETY: the raw C `data` pointers of deferred VA releases are the
 // caller's device objects, which nv_rm.h requires to outlive nv_rm_close and
 // to be usable from any thread. Every Rc/Cell/RefCell reachable from Inner
-// was created inside it and never escapes: all entry points run with the Bridge mutex
-// held and return only plain data (ids, addresses, owned fds, Arcs of
-// Send+Sync types). Rc reference counts are therefore only modified by the
-// mutex owner, and the mutex provides the happens-before between successive
-// owners on different threads. RM objects are per-client descriptors without
-// thread affinity. Moving the whole graph between threads (never sharing it
-// unlocked) is exactly what `Send` permits.
+// was created inside it and never escapes: all entry points mutating Rc
+// counts or Device Cells run with the Bridge.inner mutex held and return only
+// plain data (ids, addresses, owned fds, Arcs of Send+Sync types). RM objects
+// are per-client descriptors without thread affinity. Moving the whole graph
+// between threads (never sharing it unlocked) is exactly what `Send` permits.
 unsafe impl Send for Confined {}
 
 pub(crate) struct Bridge {
     core: Arc<Core>,
+    /// Leaf table of per-queue locks and lock-free `QueueShared` handles.
+    queues: RwLock<Vec<Option<Arc<QueueEntry>>>>,
     inner: Mutex<Confined>,
     /// Perf capture armed (frame markers take the lock only then); set at
     /// open or by a late arm from submit.
@@ -311,6 +449,7 @@ impl Bridge {
         } else {
             TimelineView::Split32
         };
+        let perf_boost_enabled = std::env::var_os("NV_RM_PERF_BOOST").is_some_and(|v| v != "0");
         let core = Arc::new(Core {
             pool: Arc::new(SlotPool::new(view)),
             waiters: Waiters::new()?,
@@ -322,17 +461,24 @@ impl Bridge {
             reclaim_pending: AtomicUsize::new(0),
             epoch: Instant::now(),
             devices: (events.as_raw_fd(), events.error_fd()),
+            control_port: device.client.port(),
+            subdevice: device.subdevice,
+            perf_boost_enabled: AtomicBool::new(perf_boost_enabled),
+            last_perf_boost: AtomicU64::new(0),
+            capture_refused: AtomicBool::new(false),
+            last_capture_probe: AtomicU64::new(0),
         });
         let capture = crate::capture::config()
             .map(|c| crate::capture::Capture::new(c, usize_from_u32(pci[1] << 8 | pci[2])));
         let bridge = Self {
             core,
+            queues: RwLock::new(Vec::new()),
             capture: AtomicBool::new(capture.is_some()),
             failed: crate::ffi::FailFlag::default(),
             process: crate::process::ProcessBound::new()
                 .map_err(|e| Error::Io("register the fork handler", e))?,
             inner: Mutex::new(Confined(Inner {
-                queues: Vec::new(),
+                queue_shareds: Vec::new(),
                 export_queue: None,
                 maps: HashMap::new(),
                 buffers: HashMap::new(),
@@ -345,18 +491,16 @@ impl Bridge {
                 pages: Vec::new(),
                 space,
                 device,
-                scratch: SubmitScratch::default(),
                 next: 1,
                 loss_handled: false,
                 capture,
-                capture_probe: None,
-                capture_refused: false,
                 capture_tag: usize_from_u32(pci[1] << 8 | pci[2]),
                 context_engines: Vec::new(),
                 bind_info: HashMap::new(),
             })),
         };
         bridge.grow(&mut bridge.lock()?.0)?;
+        bridge.core.refresh_perf_boost(true);
         Ok((bridge, info))
     }
 
@@ -421,22 +565,73 @@ impl Bridge {
         }
     }
 
+    // ---- queue table helpers ---------------------------------------------
+    /// Look up a live queue entry under the leaf `queues` read lock.
+    fn queue_entry(&self, context: u64) -> Result<Arc<QueueEntry>> {
+        let index =
+            context_index(context).ok_or_else(|| Error::Contract("unknown RM context".into()))?;
+        let table = self.queues.read().map_err(|error| {
+            Error::DeviceLost(format!(
+                "queue table lock: {error} (a thread panicked while holding it)"
+            ))
+        })?;
+        table
+            .get(index)
+            .and_then(Option::as_ref)
+            .cloned()
+            .ok_or_else(|| Error::Contract("unknown RM context".into()))
+    }
+    /// Snapshot every live queue entry under the leaf `queues` read lock.
+    fn queue_entries_snapshot(&self) -> Result<Vec<(u64, Arc<QueueEntry>)>> {
+        let table = self.queues.read().map_err(|error| {
+            Error::DeviceLost(format!(
+                "queue table lock: {error} (a thread panicked while holding it)"
+            ))
+        })?;
+        Ok(table
+            .iter()
+            .enumerate()
+            .filter_map(|(i, q)| q.as_ref().map(|e| (u64_from_usize(i) + 1, Arc::clone(e))))
+            .collect())
+    }
+    /// Test helper: inspect or mutate a live queue under its per-queue lock.
+    #[cfg(test)]
+    fn with_queue<T>(&self, context: u64, f: impl FnOnce(&mut Queue) -> T) -> Result<T> {
+        let entry = self.queue_entry(context)?;
+        let mut guard = entry.lock()?;
+        let queue = guard
+            .0
+            .queue
+            .as_mut()
+            .ok_or_else(|| Error::Contract("unknown RM context".into()))?;
+        Ok(f(queue))
+    }
+
     // ---- loss ------------------------------------------------------------
-    /// Heavy scan: read every channel's VRAM error notifier. Requires Inner.
-    fn scan_locked(&self, inner: &mut Inner) -> Result<()> {
+    /// Heavy scan: read every channel's VRAM error notifier. Must be called
+    /// without holding `Bridge.inner` or any `QueueEntry::state` lock.
+    fn scan(&self) -> Result<()> {
         if self.core.is_lost() {
-            self.lose_locked(inner);
+            let mut guard = self.lock()?;
+            self.lose_locked(&mut guard.0);
             return Err(Error::DeviceLost("Mesa RM device lost".into()));
         }
-        for queue in inner.queues.iter_mut().flatten() {
-            if let Err(error) = queue.check_error() {
+        let entries = self.queue_entries_snapshot()?;
+        for (_, entry) in entries {
+            let mut qguard = entry.lock()?;
+            if let Some(queue) = qguard.0.queue.as_mut()
+                && let Err(error) = queue.check_error()
+            {
+                drop(qguard);
                 diag!("nvk Rust RM channel notification: {error}");
-                self.lose_locked(inner);
+                let mut guard = self.lock()?;
+                self.lose_locked(&mut guard.0);
                 return Err(Error::DeviceLost(error.to_string()));
             }
         }
-        if inner.device.cpu_mapping_failed() {
-            self.lose_locked(inner);
+        let mut guard = self.lock()?;
+        if guard.0.device.cpu_mapping_failed() {
+            self.lose_locked(&mut guard.0);
             return Err(Error::DeviceLost(
                 "CPU mapping cleanup previously failed".into(),
             ));
@@ -444,14 +639,11 @@ impl Bridge {
         Ok(())
     }
     /// Cheap per-call loss check: flag load + throttle compare; at most one
-    /// heavy scan per second (skipped if another thread holds Inner — that
-    /// thread scans on its own path).
+    /// heavy scan per second.
     fn check(&self) -> Result<()> {
         self.core.live()?;
-        if self.core.scan_due(false)
-            && let Ok(mut guard) = self.inner.try_lock()
-        {
-            return self.scan_locked(&mut guard.0);
+        if self.core.scan_due(false) {
+            return self.scan();
         }
         Ok(())
     }
@@ -470,8 +662,8 @@ impl Bridge {
             return;
         }
         inner.loss_handled = true;
-        for queue in inner.queues.iter_mut().flatten() {
-            queue.stop_submissions();
+        for shared in inner.queue_shareds.iter().flatten() {
+            shared.stop_submissions();
         }
         self.core.watcher.fail_all(&self.core);
     }
@@ -493,8 +685,7 @@ impl Bridge {
             |_| {
                 // RC readiness / EINTR / 1 s period: authoritative error state.
                 core.scan_due(true);
-                let mut guard = self.lock()?;
-                self.scan_locked(&mut guard.0)
+                self.scan()
             },
         );
         if result.as_ref().is_err_and(Error::is_device_lost) {
@@ -503,8 +694,7 @@ impl Bridge {
         result
     }
     fn queue_shared(&self, context: u64) -> Result<Arc<QueueShared>> {
-        let guard = self.lock()?;
-        Ok(Arc::clone(queue_ref(&guard.0, context)?.shared()))
+        Ok(Arc::clone(&self.queue_entry(context)?.shared))
     }
     fn wait_token(&self, context: u64, token: u64, timeout_ns: u64) -> Result<bool> {
         let start = Instant::now();
@@ -522,20 +712,12 @@ impl Bridge {
     }
     fn drain_timeout(&self, timeout_ns: u64) -> Result<()> {
         let start = Instant::now();
-        let pending: Vec<(u64, u64)> = {
-            let guard = self.lock()?;
-            self.core.live()?;
-            guard
-                .0
-                .queues
-                .iter()
-                .enumerate()
-                .filter_map(|(i, q)| {
-                    q.as_ref()
-                        .map(|q| (u64_from_usize(i) + 1, q.last_token().get()))
-                })
-                .collect()
-        };
+        self.core.live()?;
+        let pending: Vec<(u64, u64)> = self
+            .queue_entries_snapshot()?
+            .into_iter()
+            .map(|(ctx, entry)| (ctx, entry.shared.last_token().get()))
+            .collect();
         for (context, token) in pending {
             let remaining = if timeout_ns == u64::MAX {
                 u64::MAX
@@ -588,32 +770,40 @@ impl Bridge {
     /// for close, where channels are freed before anything is reclaimed.
     fn reclaim_begin(inner: &mut Inner) -> u32 {
         let Inner {
-            queues, reclaim, ..
+            queue_shareds,
+            reclaim,
+            ..
         } = inner;
-        reclaim.begin(queues.iter().enumerate().filter_map(|(index, queue)| {
-            let queue = queue.as_ref()?;
-            let token = queue.last_token();
-            (token != FenceValue::new(0) && !matches!(queue.shared().retired(token), Ok(true)))
-                .then_some((
-                    u32::try_from(index).expect("context ids stay far below u32::MAX"),
-                    token.get(),
-                ))
-        }))
+        reclaim.begin(
+            queue_shareds
+                .iter()
+                .enumerate()
+                .filter_map(|(index, shared)| {
+                    let shared = shared.as_ref()?;
+                    let token = shared.last_token();
+                    (token != FenceValue::new(0) && !matches!(shared.retired(token), Ok(true)))
+                        .then_some((
+                            u32::try_from(index).expect("context ids stay far below u32::MAX"),
+                            token.get(),
+                        ))
+                }),
+        )
     }
     /// Defer `items` behind the current GPU work, or reclaim them now when
-    /// nothing is outstanding. Returns Err only for an immediate unmap
-    /// failure (the device is then lost and the VA stays reserved).
+    /// nothing is outstanding. Any ready C VA-release callbacks are appended
+    /// to `releases` so the caller invokes them after dropping `Bridge.inner`.
     fn reclaim_or_defer(
         &self,
         inner: &mut Inner,
         items: impl IntoIterator<Item = ReclaimItem>,
+        releases: &mut Vec<PendingVaRelease>,
     ) -> Result<()> {
         // Older groups first (within the per-call budget). If the new
         // snapshot is empty, every older group has retired as well, so doing
         // this one now (possibly before an older retired one still in the
         // backlog) is safe: each group is self-contained (its mappings hold
         // their memory alive) and VA ranges of different groups are disjoint.
-        self.reclaim_locked(inner, false);
+        self.reclaim_locked(inner, false, releases);
         if Self::reclaim_begin(inner) != 0 {
             inner.reclaim.commit(items);
             self.core.reclaim_pending.fetch_add(1, Ordering::Release);
@@ -621,25 +811,25 @@ impl Bridge {
         }
         let mut failed = None;
         for item in items {
-            if let Err(error) = self.reclaim_item(inner, item, failed.is_some()) {
+            if let Err(error) = self.reclaim_item(inner, item, failed.is_some(), releases) {
                 failed.get_or_insert(error);
             }
         }
         failed.map_or(Ok(()), Err)
     }
     /// Reclaim every group whose snapshot retired (all of them with `force`,
-    /// used only at close after every channel was freed).
-    fn reclaim_locked(&self, inner: &mut Inner, force: bool) {
+    /// used only at close after every channel was freed). Ready C VA-release
+    /// callbacks are pushed to `releases` for invocation outside `Bridge.inner`.
+    fn reclaim_locked(&self, inner: &mut Inner, force: bool, releases: &mut Vec<PendingVaRelease>) {
         if inner.reclaim.is_empty() {
             return;
         }
         let mut out = std::mem::take(&mut inner.reclaimed);
         // Amortised: at most RECLAIM_BUDGET groups per call, so a backlog
-        // that built up during a long GPU stall (tens of thousands of frees)
-        // never holds Inner for one long stretch of RM unmap/free ioctls on a
-        // caller (measured: 494 ms with an unbounded drain). Every call that
-        // frees also reclaims up to the budget, so the backlog drains faster
-        // than it grows once the work retired. Close is unbounded (force).
+        // that built up during a long GPU stall never holds Inner for one long
+        // stretch of RM unmap/free ioctls on a caller. Every call that frees
+        // also reclaims up to the budget, so the backlog drains faster than it
+        // grows once the work retired. Close is unbounded (force).
         let mut budget = RECLAIM_BUDGET;
         loop {
             if !force {
@@ -649,16 +839,18 @@ impl Bridge {
                 budget -= 1;
             }
             let Inner {
-                queues, reclaim, ..
+                queue_shareds,
+                reclaim,
+                ..
             } = &mut *inner;
-            let retired = |queue: u32, token: u64| match queues
+            let retired = |queue: u32, token: u64| match queue_shareds
                 .get(usize_from_u32(queue))
                 .and_then(Option::as_ref)
             {
                 // Destroyed context: its teardown waited (bounded) or lost,
                 // then RM freed its channel (RM preempts/unbinds on free).
                 None => true,
-                Some(queue) => matches!(queue.shared().retired(FenceValue::new(token)), Ok(true)),
+                Some(shared) => matches!(shared.retired(FenceValue::new(token)), Ok(true)),
             };
             if !reclaim.pop_retired(force, retired, &mut out) {
                 break;
@@ -666,7 +858,7 @@ impl Bridge {
             self.core.reclaim_pending.fetch_sub(1, Ordering::Release);
             let mut failed = false;
             for item in out.drain(..) {
-                failed |= self.reclaim_item(inner, item, failed).is_err();
+                failed |= self.reclaim_item(inner, item, failed, releases).is_err();
             }
         }
         inner.reclaimed = out;
@@ -674,15 +866,23 @@ impl Bridge {
     /// Lock-free hint check, then reclaim if Inner is free right now (status
     /// and wait paths never block on another thread's allocation).
     fn reclaim_try(&self) {
-        if self.core.reclaim_pending.load(Ordering::Acquire) != 0
-            && let Ok(mut guard) = self.inner.try_lock()
-        {
-            self.reclaim_locked(&mut guard.0, false);
+        if self.core.reclaim_pending.load(Ordering::Acquire) != 0 {
+            let mut releases = Vec::new();
+            if let Ok(mut guard) = self.inner.try_lock() {
+                self.reclaim_locked(&mut guard.0, false, &mut releases);
+            }
+            invoke_va_releases(releases);
         }
     }
     /// Perform one free. `group_failed`: an earlier unmap of the same group
     /// failed, so its VA range must stay reserved.
-    fn reclaim_item(&self, inner: &mut Inner, item: ReclaimItem, group_failed: bool) -> Result<()> {
+    fn reclaim_item(
+        &self,
+        inner: &mut Inner,
+        item: ReclaimItem,
+        group_failed: bool,
+        releases: &mut Vec<PendingVaRelease>,
+    ) -> Result<()> {
         match item {
             ReclaimItem::Mapping(mut mapping) => {
                 if let Err(error) = mapping.try_unmap() {
@@ -711,10 +911,12 @@ impl Bridge {
                         "nvk Rust RM VA {address:#x}+{size:#x} stays reserved after a failed unmap"
                     );
                 } else {
-                    // SAFETY: nv_rm_va_free's contract: `release(data, ..)` is
-                    // valid until nv_rm_close returns and takes only the
-                    // caller's VA-heap lock (never held across backend calls).
-                    unsafe { release(data, address, size) };
+                    releases.push(PendingVaRelease {
+                        address,
+                        size,
+                        release,
+                        data,
+                    });
                 }
             }
         }
@@ -814,7 +1016,9 @@ impl Bridge {
 
     // ---- submission ------------------------------------------------------
     /// Waits + work + signals in one GPFIFO segment and one doorbell, on the
-    /// calling thread. Phase 1 plans every payload without mutating it; Full
+    /// calling thread. Takes only the target queue's mutex (never contending
+    /// with allocations, bindings, reclamation, or other queues' submits on
+    /// the common path). Phase 1 plans every payload without mutating it; Full
     /// (ring pressure) or an error releases everything allocated and leaves
     /// all payloads untouched; phase 3 applies payload changes only after the
     /// batch was accepted.
@@ -831,17 +1035,23 @@ impl Bridge {
         signals: &[SyncPoint],
     ) -> Result<SubmitStatus> {
         self.core.live()?;
-        let mut guard = self.lock()?;
-        let inner = &mut guard.0;
         if self.core.scan_due(false) {
-            self.scan_locked(inner)?;
+            self.scan()?;
         }
-        // Amortised deferred reclamation (one emptiness check when idle).
-        self.reclaim_locked(inner, false);
-        if inner.capture.is_none() {
-            self.capture_late_arm(inner);
+        if !self.capture.load(Ordering::Relaxed)
+            && !self.core.capture_refused.load(Ordering::Relaxed)
+            && self.core.capture_probe_due()
+        {
+            self.capture_late_arm();
         }
-        let mut scratch = std::mem::take(&mut inner.scratch);
+        self.core.refresh_perf_boost(false);
+        let entry = self.queue_entry(context)?;
+        let mut qguard = entry.lock()?;
+        let qstate = &mut qguard.0;
+        let Some(queue) = qstate.queue.as_mut() else {
+            return Err(Error::Contract("unknown RM context".into()));
+        };
+        let scratch = &mut qstate.scratch;
         scratch.waits.clear();
         scratch.signals.clear();
         scratch.held.clear();
@@ -849,34 +1059,14 @@ impl Bridge {
         scratch.actions.clear();
         scratch.shadows.clear();
         // SAFETY: same ids as this function's, under its contract.
-        let result = unsafe {
-            self.submit_locked(
-                inner,
-                context,
-                pushes,
-                waits,
-                foreign,
-                signals,
-                &mut scratch,
-            )
-        };
+        let result =
+            unsafe { self.submit_on_queue(queue, pushes, waits, foreign, signals, scratch) };
         match &result {
             Ok(SubmitStatus::Submitted(token)) => {
                 let token = *token;
-                if inner.capture.is_some() {
-                    capture_submit(
-                        inner,
-                        context,
-                        pushes,
-                        [
-                            c_count(waits.len()),
-                            c_count(foreign.len()),
-                            c_count(signals.len()),
-                        ],
-                        token.get(),
-                    );
-                }
+                let capture_armed = self.capture.load(Ordering::Relaxed);
                 let mut notify = !scratch.signals.is_empty();
+                let mut lost = false;
                 for action in scratch.actions.drain(..) {
                     match action {
                         Action::Consume(sync, planned, fresh) => {
@@ -909,29 +1099,42 @@ impl Bridge {
                                 // The batch is accepted and waits on a gate that
                                 // can no longer be released: never as success.
                                 diag!("nvk Rust RM foreign gate registration: {error}");
-                                self.lose_locked(inner);
+                                lost = true;
                             }
                         }
                         Action::SharedGate(shared, target, gate) => {
-                            if let Err(error) = self.ensure_watcher_host(inner).and_then(|()| {
+                            let host = self
+                                .lock()
+                                .and_then(|mut g| self.ensure_watcher_host(&mut g.0));
+                            if let Err(error) = host.and_then(|()| {
                                 self.core
                                     .watcher
                                     .shared_gate(&self.core, shared, target, gate)
                             }) {
                                 diag!("nvk Rust RM shared gate registration: {error}");
-                                self.lose_locked(inner);
+                                lost = true;
                             }
                         }
                         Action::SharedPoint(shared, target, point) => {
-                            if let Err(error) = shared
+                            let res = shared
                                 .add_point(target, point)
-                                .and_then(|()| self.ensure_watcher_host(inner))
-                                .and_then(|()| self.core.watcher.publish(&self.core, shared))
-                            {
+                                .and_then(|()| {
+                                    let mut g = self.lock()?;
+                                    self.ensure_watcher_host(&mut g.0)
+                                })
+                                .and_then(|()| self.core.watcher.publish(&self.core, shared));
+                            if let Err(error) = res {
                                 diag!("nvk Rust RM shared publication: {error}");
-                                self.lose_locked(inner);
+                                lost = true;
                             }
                         }
+                    }
+                }
+                if lost {
+                    if let Ok(mut guard) = self.lock() {
+                        self.lose_locked(&mut guard.0);
+                    } else {
+                        self.core.mark_lost();
                     }
                 }
                 // WAIT_PENDING waiters observe the pending state committed
@@ -940,6 +1143,26 @@ impl Bridge {
                 std::sync::atomic::fence(Ordering::SeqCst);
                 if notify && self.core.pending_waiters.load(Ordering::SeqCst) != 0 {
                     self.core.waiters.notify();
+                }
+                if capture_armed {
+                    // Drain this queue's timestamps while holding its lock,
+                    // then record into Inner.capture under `Bridge.inner`.
+                    let mut times = Vec::new();
+                    if let Err(error) = queue.drain_timing(&mut times) {
+                        diag!("nvk Rust RM capture: timing ring read failed: {error}");
+                    }
+                    drop(qguard);
+                    self.capture_submit(
+                        context,
+                        pushes,
+                        [
+                            c_count(waits.len()),
+                            c_count(foreign.len()),
+                            c_count(signals.len()),
+                        ],
+                        token.get(),
+                        &times,
+                    );
                 }
             }
             _ => {
@@ -950,17 +1173,14 @@ impl Bridge {
                 scratch.actions.clear();
             }
         }
-        inner.scratch = scratch;
         result
     }
     /// # Safety
     /// As for `submit`: every `sync` id in `waits` and `signals` is 0 or a
     /// live nv_rm_sync_create payload for the whole call.
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn submit_locked(
+    unsafe fn submit_on_queue(
         &self,
-        inner: &mut Inner,
-        context: u64,
+        queue: &mut Queue,
         pushes: &[Push],
         waits: &[SyncPoint],
         foreign: &[Arc<Foreign>],
@@ -968,10 +1188,9 @@ impl Bridge {
         s: &mut SubmitScratch,
     ) -> Result<SubmitStatus> {
         let pool = &self.core.pool;
-        queue_ref(inner, context)?;
         for f in foreign {
             if !f.ready(false)? {
-                let gate = self.slot_locked(inner)?;
+                let gate = self.slot()?;
                 s.allocated.push(gate);
                 s.held.push(gate);
                 s.waits.push(SemaphoreOp::AcquireBinary(pool.gpu(gate)));
@@ -992,13 +1211,13 @@ impl Bridge {
                 WaitPlan::Complete => {
                     if consumes {
                         // A satisfied binary/foreign wait still unsignals it.
-                        let fresh = self.slot_locked(inner)?;
+                        let fresh = self.slot()?;
                         s.allocated.push(fresh);
                         s.actions.push(Action::Rebind(sync, fresh));
                     }
                 }
                 WaitPlan::Binary(slot) => {
-                    let fresh = self.slot_locked(inner)?;
+                    let fresh = self.slot()?;
                     s.allocated.push(fresh);
                     s.held.push(slot);
                     s.waits.push(SemaphoreOp::AcquireBinary(pool.gpu(slot)));
@@ -1015,8 +1234,8 @@ impl Bridge {
                         .push(SemaphoreOp::AcquireTimeline(pool.gpu(slot), value));
                 }
                 WaitPlan::Foreign(f) => {
-                    let gate = self.slot_locked(inner)?;
-                    let fresh = self.slot_locked(inner)?;
+                    let gate = self.slot()?;
+                    let fresh = self.slot()?;
                     s.allocated.push(gate);
                     s.allocated.push(fresh);
                     s.held.push(gate);
@@ -1025,7 +1244,7 @@ impl Bridge {
                     s.actions.push(Action::Rebind(sync, fresh));
                 }
                 WaitPlan::Shared(shared, target) => {
-                    let gate = self.slot_locked(inner)?;
+                    let gate = self.slot()?;
                     s.allocated.push(gate);
                     s.held.push(gate);
                     s.waits.push(SemaphoreOp::AcquireBinary(pool.gpu(gate)));
@@ -1075,7 +1294,7 @@ impl Bridge {
                     s.actions.push(Action::Signal(sync, value, slot));
                 }
                 SignalPlan::ReplaceForeign => {
-                    let fresh = self.slot_locked(inner)?;
+                    let fresh = self.slot()?;
                     s.allocated.push(fresh);
                     s.held.push(fresh);
                     s.signals.push(SemaphoreOp::ReleaseBinary(pool.gpu(fresh)));
@@ -1083,7 +1302,7 @@ impl Bridge {
                     s.actions.push(Action::Signal(sync, point.value, fresh));
                 }
                 SignalPlan::Shared(shared, target) => {
-                    let point_slot = self.slot_locked(inner)?;
+                    let point_slot = self.slot()?;
                     s.allocated.push(point_slot);
                     s.held.push(point_slot);
                     s.signals
@@ -1093,18 +1312,37 @@ impl Bridge {
                 }
             }
         }
-        let space = &inner.space;
-        let queue = queue_slot(&mut inner.queues, context)?;
         let shadows = &s.shadows;
-        let result = queue.submit(pushes, space, &s.waits, &s.signals, &s.held, |_| {
-            for &(slot, value) in shadows {
-                pool.raise_shadow(slot, value)?;
-            }
-            Ok(())
-        });
+        let mut retired_overflow = Vec::new();
+        let result = queue.submit_with_overflow(
+            pushes,
+            &s.waits,
+            &s.signals,
+            &s.held,
+            |_| {
+                for &(slot, value) in shadows {
+                    pool.raise_shadow(slot, value)?;
+                }
+                Ok(())
+            },
+            &mut |words| {
+                let guard = self.lock()?;
+                Queue::allocate_overflow_segment(&guard.0.device, &guard.0.space, words)
+            },
+            &mut retired_overflow,
+        );
+        if !retired_overflow.is_empty() {
+            // Drop retired overflow RM objects under `Bridge.inner` so `Rc`
+            // refcounts on `Device`/`AddressSpace` are never mutated unlocked.
+            let _guard = self.lock()?;
+            drop(retired_overflow);
+        }
         let status = match result {
             Ok(status) => status,
-            Err(error) => return Err(self.submit_failed(inner, &error)),
+            Err(error) => {
+                let mut guard = self.lock()?;
+                return Err(self.submit_failed(&mut guard.0, &error));
+            }
         };
         if let SubmitStatus::Submitted(_) = status {
             // Allocated references now belong to payloads/gates/points via
@@ -1130,6 +1368,25 @@ impl Bridge {
         Ok(())
     }
 
+    /// Ensure the internal export queue exists and return its context id.
+    fn ensure_export_queue(&self) -> Result<u64> {
+        {
+            let guard = self.lock()?;
+            if let Some(context) = guard.0.export_queue {
+                return Ok(context);
+            }
+        }
+        let context = self.create_context_locked(1, None)?;
+        let mut guard = self.lock()?;
+        if let Some(existing) = guard.0.export_queue {
+            // Another thread raced us and created it first; keep theirs.
+            drop(guard);
+            return Ok(existing);
+        }
+        guard.0.export_queue = Some(context);
+        Ok(context)
+    }
+
     /// SYNC_FD export of the binary payload `id`.
     ///
     /// # Safety
@@ -1141,8 +1398,6 @@ impl Bridge {
         if sync.timeline {
             return Err(Error::Contract("timeline SYNC_FD export is invalid".into()));
         }
-        let mut guard = self.lock()?;
-        let inner = &mut guard.0;
         self.core.live()?;
         enum Next {
             Done(Option<OwnedFd>),
@@ -1205,7 +1460,14 @@ impl Bridge {
         match next {
             Next::Done(fd) => Ok(fd),
             Next::Fence(context, token) => {
-                let queue = queue_ref(inner, context)?;
+                let entry = self.queue_entry(context)?;
+                let qguard = entry.lock()?;
+                let queue = qguard
+                    .0
+                    .queue
+                    .as_ref()
+                    .ok_or_else(|| Error::Contract("unknown RM context".into()))?;
+                let _inner = self.lock()?;
                 // SAFETY: `drm_fd` is this function's, under its contract.
                 unsafe { queue.context_fence(drm_fd, token) }.map(Some)
             }
@@ -1214,23 +1476,41 @@ impl Bridge {
                 // submit thread's later GPU release completes it. No CPU wait
                 // happens here; ring pressure is a named capacity error.
                 let pool = &self.core.pool;
-                let context = match inner.export_queue {
-                    Some(context) => context,
-                    None => match self.create_context(inner, 1, None) {
-                        Ok(context) => {
-                            inner.export_queue = Some(context);
-                            context
-                        }
-                        Err(error) => {
-                            pool.release(slot);
-                            return Err(error);
-                        }
-                    },
+                let context = match self.ensure_export_queue() {
+                    Ok(context) => context,
+                    Err(error) => {
+                        pool.release(slot);
+                        return Err(error);
+                    }
+                };
+                let entry = match self.queue_entry(context) {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        pool.release(slot);
+                        return Err(error);
+                    }
+                };
+                let mut qguard = match entry.lock() {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        pool.release(slot);
+                        return Err(error);
+                    }
+                };
+                let mut guard = match self.lock() {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        pool.release(slot);
+                        return Err(error);
+                    }
+                };
+                let inner = &mut guard.0;
+                let Some(queue) = qguard.0.queue.as_mut() else {
+                    pool.release(slot);
+                    return Err(Error::Contract("unknown RM context".into()));
                 };
                 let waits = [SemaphoreOp::AcquireBinary(pool.gpu(slot))];
-                let space = &inner.space;
-                let queue = queue_slot(&mut inner.queues, context)?;
-                let status = queue.submit(&[], space, &waits, &[], &[slot], |_| Ok(()));
+                let status = queue.submit(&[], &inner.space, &waits, &[], &[slot], |_| Ok(()));
                 pool.release(slot); // the accepted batch holds its own reference
                 let token = match status {
                     Ok(SubmitStatus::Submitted(token)) => token,
@@ -1242,7 +1522,6 @@ impl Bridge {
                     }
                     Err(error) => return Err(self.submit_failed(inner, &error)),
                 };
-                let queue = queue_ref(inner, context)?;
                 // SAFETY: `drm_fd` is this function's, under its contract.
                 unsafe { queue.context_fence(drm_fd, token.get()) }.map(Some)
             }
@@ -1250,20 +1529,19 @@ impl Bridge {
                 // Imported shared payloads have no process-local producer
                 // queue: an internal export queue waits on a watcher-owned
                 // gate (released when the shared generation completes).
-                let context = match inner.export_queue {
-                    Some(context) => context,
-                    None => {
-                        let context = self.create_context(inner, 1, None)?;
-                        inner.export_queue = Some(context);
-                        context
-                    }
-                };
+                let context = self.ensure_export_queue()?;
+                let entry = self.queue_entry(context)?;
+                let mut qguard = entry.lock()?;
+                let mut guard = self.lock()?;
+                let inner = &mut guard.0;
                 let pool = &self.core.pool;
                 let gate = self.slot_locked(inner)?;
                 let waits = [SemaphoreOp::AcquireBinary(pool.gpu(gate))];
-                let space = &inner.space;
-                let queue = queue_slot(&mut inner.queues, context)?;
-                let status = queue.submit(&[], space, &waits, &[], &[gate], |_| Ok(()));
+                let Some(queue) = qguard.0.queue.as_mut() else {
+                    pool.release(gate);
+                    return Err(Error::Contract("unknown RM context".into()));
+                };
+                let status = queue.submit(&[], &inner.space, &waits, &[], &[gate], |_| Ok(()));
                 let token = match status {
                     Ok(SubmitStatus::Submitted(token)) => token,
                     other => {
@@ -1295,7 +1573,6 @@ impl Bridge {
                     self.lose_locked(inner);
                     return Err(error);
                 }
-                let queue = queue_ref(inner, context)?;
                 // SAFETY: `drm_fd` is this function's, under its contract.
                 unsafe { queue.context_fence(drm_fd, token.get()) }.map(Some)
             }
@@ -1309,39 +1586,49 @@ impl Bridge {
     /// VA → allocation index is seeded from the live binds. A context whose
     /// timestamps cannot be enabled refuses the arm loudly (no partial
     /// capture) and the probe stops.
-    fn capture_late_arm(&self, inner: &mut Inner) {
-        if inner.capture_refused {
-            return;
-        }
-        let now = Instant::now();
-        if inner
-            .capture_probe
-            .is_some_and(|last| now.duration_since(last) < crate::capture::ARM_POLL)
-        {
-            return;
-        }
-        inner.capture_probe = Some(now);
+    fn capture_late_arm(&self) {
         let Some(config) = crate::capture::config() else {
             return;
         };
-        let mut cap = crate::capture::Capture::new(config, inner.capture_tag);
-        for (i, queue) in inner.queues.iter_mut().enumerate() {
-            let Some(queue) = queue.as_mut() else {
-                continue;
+        let Ok(entries) = self.queue_entries_snapshot() else {
+            return;
+        };
+        let mut enabled = Vec::new();
+        for (ctx_id, entry) in entries {
+            let Ok(mut qguard) = entry.lock() else {
+                return;
             };
-            if let Err(error) = queue.enable_timing(&inner.space) {
-                crate::diag::diag!(
-                    "nvk Rust RM capture: late arm refused, context {} has no timestamps: {error}",
-                    i + 1
-                );
-                // Never retried: the probe interval would repeat the refusal.
-                inner.capture_refused = true;
+            let Ok(guard) = self.lock() else {
+                return;
+            };
+            if guard.0.capture.is_some() {
                 return;
             }
+            if let Some(queue) = qguard.0.queue.as_mut() {
+                if let Err(error) = queue.enable_timing(&guard.0.space) {
+                    crate::diag::diag!(
+                        "nvk Rust RM capture: late arm refused, context {ctx_id} has no timestamps: {error}"
+                    );
+                    self.core.capture_refused.store(true, Ordering::Relaxed);
+                    return;
+                }
+                enabled.push((ctx_id, queue.channel_class()));
+            }
+        }
+        let Ok(mut guard) = self.lock() else {
+            return;
+        };
+        let inner = &mut guard.0;
+        if inner.capture.is_some() {
+            return;
+        }
+        let mut cap = crate::capture::Capture::new(config, inner.capture_tag);
+        for (ctx_id, class) in enabled {
+            let idx = context_index(ctx_id).unwrap_or(0);
             cap.add_context(
-                u64_from_usize(i) + 1,
-                inner.context_engines.get(i).copied().unwrap_or(0),
-                queue.channel_class(),
+                ctx_id,
+                inner.context_engines.get(idx).copied().unwrap_or(0),
+                class,
             );
         }
         for &(address, size, memory, offset) in inner.bind_info.values() {
@@ -1349,7 +1636,7 @@ impl Bridge {
         }
         crate::diag::diag!(
             "nvk Rust RM capture armed late: {} contexts, {} binds indexed",
-            inner.queues.iter().flatten().count(),
+            inner.queue_shareds.iter().flatten().count(),
             cap.binds.len()
         );
         inner.capture = Some(cap);
@@ -1357,9 +1644,20 @@ impl Bridge {
     }
     /// `share`: the context whose TSG the new context's channel joins on
     /// its own subcontext (VEID); `None` gives the context a TSG of its own.
-    fn create_context(&self, inner: &mut Inner, engines: u32, share: Option<u64>) -> Result<u64> {
+    /// Acquires `share`'s queue lock (if any) BEFORE `Bridge.inner`.
+    fn create_context_locked(&self, engines: u32, share: Option<u64>) -> Result<u64> {
+        let share_entry = match share {
+            Some(id) => Some(self.queue_entry(id)?),
+            None => None,
+        };
+        let share_guard = match share_entry.as_ref() {
+            Some(entry) => Some(entry.lock()?),
+            None => None,
+        };
+        let mut guard = self.lock()?;
+        let inner = &mut guard.0;
         let retire = self.slot_locked(inner)?;
-        let created = match share {
+        let created = match share_guard.as_ref() {
             None => Queue::new_with_events(
                 &inner.device,
                 &inner.space,
@@ -1368,33 +1666,44 @@ impl Bridge {
                 &self.core.pool,
                 retire,
             ),
-            Some(share) => match queue_ref(inner, share) {
-                Ok(share) => Queue::new_in_group(
+            Some(sguard) => match sguard.0.queue.as_ref() {
+                Some(share_q) => Queue::new_in_group(
                     &inner.device,
                     &inner.space,
                     engines,
                     &inner.events,
                     &self.core.pool,
                     retire,
-                    share,
+                    share_q,
                 ),
-                Err(error) => Err(error),
+                None => Err(Error::Contract("unknown RM context".into())),
             },
         };
         match created {
             Ok(mut queue) => {
+                let id = u64_from_usize(inner.queue_shareds.len()) + 1;
                 if let Some(cap) = inner.capture.as_mut() {
                     // Loud: an armed capture without timestamps is refused.
                     queue.enable_timing(&inner.space)?;
-                    cap.add_context(
-                        u64_from_usize(inner.queues.len()) + 1,
-                        engines,
-                        queue.channel_class(),
-                    );
+                    cap.add_context(id, engines, queue.channel_class());
                 }
-                inner.queues.push(Some(queue));
+                let shared = Arc::clone(queue.shared());
+                inner.queue_shareds.push(Some(Arc::clone(&shared)));
                 inner.context_engines.push(engines);
-                Ok(u64_from_usize(inner.queues.len()))
+                let entry = Arc::new(QueueEntry {
+                    shared,
+                    state: Mutex::new(ConfinedQueue(QueueState {
+                        queue: Some(queue),
+                        scratch: SubmitScratch::default(),
+                    })),
+                });
+                let mut table = self.queues.write().map_err(|error| {
+                    Error::DeviceLost(format!(
+                        "queue table lock: {error} (a thread panicked while holding it)"
+                    ))
+                })?;
+                table.push(Some(entry));
+                Ok(id)
             }
             Err(error) => {
                 self.core.pool.release(retire);
@@ -1402,64 +1711,59 @@ impl Bridge {
             }
         }
     }
-}
-/// Perf capture of one accepted batch (capture.rs): drains completed
-/// timestamps of every queue and, while recording, writes the batch with the
-/// pushbuffer words of each push that lies in a currently CPU-mapped
-/// allocation (others are recorded without contents).
-fn capture_submit(inner: &mut Inner, context: u64, pushes: &[Push], counts: [u32; 3], token: u64) {
-    let Some(mut cap) = inner.capture.take() else {
-        return;
-    };
-    let device = &inner.device;
-    let active = cap.active(|| {
-        let mut time = 0u64;
-        // The GPU time only labels the capture start; a failed read leaves
-        // it 0 and the capture runs on.
-        if let Err(error) = device
-            .client
-            .control(device.subdevice, 0x20800403, &mut time)
-        {
-            diag!("nvk Rust RM capture: GPU time read failed: {error}");
-        }
-        time
-    });
-    let mut times = Vec::new();
-    for (i, q) in inner.queues.iter_mut().enumerate() {
-        if let Some(q) = q.as_mut() {
-            if let Err(error) = q.drain_timing(&mut times) {
-                diag!("nvk Rust RM capture: timing ring read failed: {error}");
+    /// Perf capture of one accepted batch (capture.rs): drains completed
+    /// timestamps and, while recording, writes the batch with the pushbuffer
+    /// words of each push that lies in a currently CPU-mapped allocation.
+    fn capture_submit(
+        &self,
+        context: u64,
+        pushes: &[Push],
+        counts: [u32; 3],
+        token: u64,
+        context_times: &[(u64, u64, u64)],
+    ) {
+        let Ok(mut guard) = self.lock() else {
+            return;
+        };
+        let inner = &mut guard.0;
+        let Some(mut cap) = inner.capture.take() else {
+            return;
+        };
+        let device = &inner.device;
+        let active = cap.active(|| {
+            let mut time = 0u64;
+            if let Err(error) = device
+                .client
+                .control(device.subdevice, 0x20800403, &mut time)
+            {
+                diag!("nvk Rust RM capture: GPU time read failed: {error}");
             }
-            if active {
-                for (tok, start, end) in times.drain(..) {
-                    cap.time(u64_from_usize(i) + 1, tok, start, end);
-                }
+            time
+        });
+        if active {
+            for &(tok, start, end) in context_times {
+                cap.time(context, tok, start, end);
             }
-            times.clear();
+            let data: Vec<_> = pushes
+                .iter()
+                .map(|p| {
+                    let words = if cap.config.push {
+                        capture_push(inner, &cap.binds, p)
+                    } else {
+                        None
+                    };
+                    (p.address, p.size_B, p.flags, words)
+                })
+                .collect();
+            let pools = crate::capture::pool_binds(data.iter().filter_map(|d| d.3.as_deref()));
+            cap.submit(context, token, counts, &data);
+            for pool in pools {
+                let bytes = capture_read(inner, &cap.binds, pool.address, pool.size);
+                cap.pool(token, &pool, bytes.as_deref());
+            }
         }
+        inner.capture = Some(cap);
     }
-    if active {
-        let data: Vec<_> = pushes
-            .iter()
-            .map(|p| {
-                let words = if cap.config.push {
-                    capture_push(inner, &cap.binds, p)
-                } else {
-                    None
-                };
-                (p.address, p.size_B, p.flags, words)
-            })
-            .collect();
-        // Texture header / sampler pools this batch binds: their contents
-        // as the CPU wrote them, read at submission (capture.rs REC_POOL).
-        let pools = crate::capture::pool_binds(data.iter().filter_map(|d| d.3.as_deref()));
-        cap.submit(context, token, counts, &data);
-        for pool in pools {
-            let bytes = capture_read(inner, &cap.binds, pool.address, pool.size);
-            cap.pool(token, &pool, bytes.as_deref());
-        }
-    }
-    inner.capture = Some(cap);
 }
 fn capture_push(
     inner: &Inner,
@@ -1532,18 +1836,10 @@ fn strict_teardown() -> bool {
     std::env::var_os("NV_RM_STRICT_TEARDOWN").is_some_and(|v| v != "0")
 }
 /// Index of a 1-based context id (`nv_rm_context_create` returns
-/// `queues.len()` after the push) into `Inner.queues`; None for 0 and for ids
+/// `queues.len()` after the push) into `Bridge.queues`; None for 0 and for ids
 /// beyond the address space.
 fn context_index(context: u64) -> Option<usize> {
     context.checked_sub(1).and_then(|i| usize::try_from(i).ok())
-}
-/// The live queue of `context`, borrowed from the queue table alone so other
-/// fields of Inner stay usable.
-fn queue_slot(queues: &mut [Option<Queue>], context: u64) -> Result<&mut Queue> {
-    context_index(context)
-        .and_then(|i| queues.get_mut(i))
-        .and_then(Option::as_mut)
-        .ok_or_else(|| Error::Contract("unknown RM context".into()))
 }
 /// A count of an array C passed with a u32 count (`nv_rm.h`): it fits u32.
 fn c_count(len: usize) -> u32 {
@@ -1556,13 +1852,6 @@ fn sync_pointer(id: NvRmSyncId) -> Result<*const SyncObj> {
     usize::try_from(id)
         .map(std::ptr::with_exposed_provenance)
         .map_err(|error| Error::Contract(format!("synchronization id {id:#x}: {error}")))
-}
-fn queue_ref(inner: &Inner, context: u64) -> Result<&Queue> {
-    context
-        .checked_sub(1)
-        .and_then(|i| inner.queues.get(usize::try_from(i).ok()?))
-        .and_then(Option::as_ref)
-        .ok_or_else(|| Error::Contract("unknown RM context".into()))
 }
 /// The deadline of a caller's wait. `u64::MAX` is the caller asking for no
 /// bound (RUST.md §7's exemption): a Vulkan `UINT64_MAX` timeout, or the nvkmd backend's
@@ -1598,6 +1887,15 @@ impl Drop for Bridge {
             }
         }
         self.core.watcher.stop(&self.core);
+        let mut entries = match self.queues.write() {
+            Ok(mut table) => std::mem::take(&mut *table),
+            Err(error) => {
+                diag!("RM close: queue table poisoned ({error}); explicit teardown skipped");
+                self.core.pool.close();
+                self.core.clear_perf_boost();
+                return;
+            }
+        };
         let mut guard = match self.lock() {
             Ok(guard) => guard,
             Err(error) => {
@@ -1606,27 +1904,40 @@ impl Drop for Bridge {
                 // order, and leaked payloads stop touching the pool's pages.
                 diag!("RM close: {error}; explicit teardown skipped");
                 self.core.pool.close();
+                self.core.clear_perf_boost();
                 return;
             }
         };
         let inner = &mut guard.0;
-        for (index, queue) in inner.queues.iter().enumerate() {
-            if let Some(queue) = queue {
-                self.check_idle_before_free(u64_from_usize(index) + 1, queue);
+        let mut to_drop = Vec::new();
+        for (index, entry) in entries.drain(..).enumerate() {
+            if let Some(entry) = entry {
+                match entry.lock() {
+                    Ok(mut qguard) => {
+                        if let Some(queue) = qguard.0.queue.take() {
+                            self.check_idle_before_free(u64_from_usize(index) + 1, &queue);
+                            to_drop.push(queue);
+                        }
+                    }
+                    Err(error) => diag!("RM close: context {}: {error}", index + 1),
+                }
             }
         }
         // Leaked payloads (API misuse) must not touch unmapped pages.
         self.core.pool.close();
         // Free every channel directly, with no schedule-off first (stock
         // order: drain, then RM free; libnvidia-glcore 580 ELF b78280).
-        // Channels go first (Inner's first
-        // field, so the same order as the implicit drop), then nothing can
-        // reach deferred objects any more:
-        // unmap/free them and return their VA ranges to C before this
-        // returns (nv_rm.h: releases never run after nv_rm_close).
-        inner.queues.clear();
+        // Channels go first while `Inner` stays alive, then nothing can reach
+        // deferred objects any more: unmap/free them and return their VA ranges
+        // to C before this returns (nv_rm.h: releases never run after nv_rm_close).
+        drop(to_drop);
+        inner.queue_shareds.clear();
         inner.export_queue = None;
-        self.reclaim_locked(inner, true);
+        let mut releases = Vec::new();
+        self.reclaim_locked(inner, true, &mut releases);
+        drop(guard);
+        invoke_va_releases(releases);
+        self.core.clear_perf_boost();
         // The rest of Inner (mappings, listeners, pool pages, space, device)
         // drops with the Bridge after this function, in field order.
     }

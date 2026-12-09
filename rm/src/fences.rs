@@ -142,16 +142,61 @@ pub(crate) fn sync_status(fd: RawFd) -> Result<i32> {
     sync_status_with(|info, _entries| call(fd, b'>', 4, 3, info, "query sync_file status"))
 }
 
+/// Stack-allocated fence entries for the single-ioctl `SYNC_IOC_FILE_INFO` fast path.
+/// Covers almost all sync_files (single and small merged fences) in one syscall; sync_files
+/// with more fences return `EINVAL` and fall back to the two-pass count query.
+const INLINE_FENCES: usize = 8;
+
+fn interpret_fence_info(
+    info: &SyncFileInfo,
+    entries: &[SyncFenceInfo],
+    capacity: u32,
+) -> Result<i32> {
+    if info.status < 0 {
+        return Ok(info.status);
+    }
+    if info.count == 0 || info.count > capacity {
+        return Err(Error::Contract(format!(
+            "sync_file fence count changed outside supplied capacity: {capacity} -> {}",
+            info.count
+        )));
+    }
+    let returned = &entries[..usize_from_u32(info.count)];
+    // The kernel's full-query summary stops at its first nonpositive child.
+    // Inspect every entry so a preceding pending child cannot hide an error.
+    if let Some(failed) = returned.iter().find(|entry| entry.status < 0) {
+        return Ok(failed.status);
+    }
+    Ok(i32::from(
+        info.status > 0 && returned.iter().all(|entry| entry.status > 0),
+    ))
+}
+
 // Linux v4.19 sync_file_ioctl_fence_info's zero-count branch reports only
 // dma_fence_is_signaled, hiding errors. v5.10/v6.18 use get_status; verify
-// positive summaries using children without guessing which kernel is installed.
-// Follow public libsync's two-pass FILE_INFO protocol, without allocating or
-// querying children for active/failed summaries. The owned sync_file generation
-// is immutable; modern chain unwrapping may remove completed predecessors, so
-// accept a smaller returned count, never an oversized or empty result.
+// summaries using children in a single ioctl via a stack buffer, falling back
+// to libsync's two-pass FILE_INFO protocol when the sync_file holds more than
+// INLINE_FENCES entries (kernel returns EINVAL).
 fn sync_status_with(
     mut query: impl FnMut(&mut SyncFileInfo, &mut [SyncFenceInfo]) -> Result<()>,
 ) -> Result<i32> {
+    let mut inline = [SyncFenceInfo::default(); INLINE_FENCES];
+    let inline_cap = u32::try_from(INLINE_FENCES).expect("INLINE_FENCES fits u32");
+    let mut fast = SyncFileInfo {
+        count: inline_cap,
+        entries: u64_from_usize(inline.as_mut_ptr().expose_provenance()),
+        ..Default::default()
+    };
+    match query(&mut fast, &mut inline) {
+        Ok(()) => return interpret_fence_info(&fast, &inline, inline_cap),
+        Err(Error::Io(_, err)) if err.raw_os_error() == Some(22) => {
+            // EINVAL: kernel rejected the supplied capacity because the
+            // sync_file carries more than INLINE_FENCES fences; fall back to
+            // the two-pass count query below.
+        }
+        Err(err) => return Err(err),
+    }
+
     let mut info = SyncFileInfo::default();
     query(&mut info, &mut [])?;
     if info.status <= 0 {
@@ -168,36 +213,6 @@ fn sync_status_with(
             "sync_file fence count {count} is empty or exceeds kernel/Rust allocation byte limits"
         )));
     }
-    let mut inspect = |entries: &mut [SyncFenceInfo]| -> Result<i32> {
-        // Reset all input/reserved fields, retaining only the advertised bound.
-        let mut details = SyncFileInfo {
-            count,
-            entries: u64_from_usize(entries.as_mut_ptr().expose_provenance()),
-            ..Default::default()
-        };
-        query(&mut details, entries)?;
-        if details.count == 0 || details.count > count {
-            return Err(Error::Contract(format!(
-                "sync_file fence count changed outside supplied capacity: {count} -> {}",
-                details.count
-            )));
-        }
-        let entries = &entries[..usize_from_u32(details.count)];
-        // The kernel's full-query summary stops at its first nonpositive child.
-        // Inspect every entry so a preceding pending child cannot hide an error.
-        if details.status < 0 {
-            return Ok(details.status);
-        }
-        if let Some(failed) = entries.iter().find(|entry| entry.status < 0) {
-            return Ok(failed.status);
-        }
-        Ok(i32::from(
-            details.status > 0 && entries.iter().all(|entry| entry.status > 0),
-        ))
-    };
-    if count == 1 {
-        return inspect(&mut [SyncFenceInfo::default()]);
-    }
     let mut entries = Vec::new();
     entries
         .try_reserve_exact(usize_from_u32(count))
@@ -208,7 +223,14 @@ fn sync_status_with(
             )
         })?;
     entries.resize(usize_from_u32(count), SyncFenceInfo::default());
-    inspect(&mut entries)
+    // Reset all input/reserved fields, retaining only the advertised bound.
+    let mut details = SyncFileInfo {
+        count,
+        entries: u64_from_usize(entries.as_mut_ptr().expose_provenance()),
+        ..Default::default()
+    };
+    query(&mut details, &mut entries)?;
+    interpret_fence_info(&details, &entries, count)
 }
 
 struct DrmContext {
@@ -1092,26 +1114,9 @@ mod tests {
     }
 
     #[test]
-    fn sync_status_pending_and_error_need_only_summary() {
-        for status in [0, -5, -110] {
-            let mut calls = 0;
-            let result = sync_status_with(|info, entries| {
-                calls += 1;
-                assert_eq!(info.count, 0);
-                assert_eq!(info.entries, 0);
-                assert!(entries.is_empty());
-                info.status = status;
-                info.count = u32::MAX; // Not an allocation request on this path.
-                Ok(())
-            });
-            assert_eq!(result.unwrap(), status);
-            assert_eq!(calls, 1);
-        }
-    }
-
-    #[test]
-    fn sync_status_legacy_positive_summary_cannot_hide_child_error() {
+    fn sync_status_fast_path_single_ioctl_handles_pending_signaled_and_errors() {
         for (statuses, expected) in [
+            (vec![0], 0),
             (vec![1], 1),
             (vec![-110], -110),
             (vec![1, -5], -5),
@@ -1122,7 +1127,70 @@ mod tests {
             let mut calls = 0;
             let result = sync_status_with(|info, entries| {
                 calls += 1;
+                assert_eq!(usize_from_u32(info.count), INLINE_FENCES);
+                assert_eq!(entries.len(), INLINE_FENCES);
+                assert_eq!(
+                    info.entries,
+                    u64_from_usize(entries.as_mut_ptr().expose_provenance())
+                );
+                assert_eq!((info.flags, info.padding), (0, 0));
+                info.count = u32::try_from(statuses.len()).unwrap();
+                info.status = statuses.iter().copied().find(|s| *s <= 0).unwrap_or(1);
+                for (entry, status) in entries.iter_mut().zip(&statuses) {
+                    entry.status = *status;
+                }
+                Ok(())
+            });
+            assert_eq!(result.unwrap(), expected, "children={statuses:?}");
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn sync_status_fallback_pending_and_error_need_only_summary() {
+        for status in [0, -5, -110] {
+            let mut calls = 0;
+            let result = sync_status_with(|info, entries| {
+                calls += 1;
                 if calls == 1 {
+                    assert_eq!(usize_from_u32(info.count), INLINE_FENCES);
+                    return Err(Error::Io(
+                        "query sync_file status",
+                        io::Error::from_raw_os_error(22),
+                    ));
+                }
+                assert_eq!(info.count, 0);
+                assert_eq!(info.entries, 0);
+                assert!(entries.is_empty());
+                info.status = status;
+                info.count = u32::MAX; // Not an allocation request on this path.
+                Ok(())
+            });
+            assert_eq!(result.unwrap(), status);
+            assert_eq!(calls, 2);
+        }
+    }
+
+    #[test]
+    fn sync_status_fallback_positive_summary_cannot_hide_child_error() {
+        let nine_ok = vec![1; INLINE_FENCES + 1];
+        let mut nine_err = vec![1; INLINE_FENCES + 1];
+        nine_err[INLINE_FENCES] = -5;
+        let mut nine_pending_then_err = vec![1; INLINE_FENCES + 1];
+        nine_pending_then_err[0] = 0;
+        nine_pending_then_err[INLINE_FENCES] = -110;
+        for (statuses, expected) in [(nine_ok, 1), (nine_err, -5), (nine_pending_then_err, -110)] {
+            let mut calls = 0;
+            let result = sync_status_with(|info, entries| {
+                calls += 1;
+                if calls == 1 {
+                    // Too many fences for stack buffer: kernel returns EINVAL.
+                    return Err(Error::Io(
+                        "query sync_file status",
+                        io::Error::from_raw_os_error(22),
+                    ));
+                }
+                if calls == 2 {
                     assert!(entries.is_empty());
                     info.status = 1; // Legacy boolean summary, including failures.
                     info.count = u32::try_from(statuses.len()).unwrap();
@@ -1133,7 +1201,6 @@ mod tests {
                         u64_from_usize(entries.as_mut_ptr().expose_provenance())
                     );
                     assert_eq!((info.flags, info.padding), (0, 0));
-                    // Exact old kernel aggregation: first nonpositive wins.
                     info.status = statuses.iter().copied().find(|s| *s <= 0).unwrap_or(1);
                     for (entry, status) in entries.iter_mut().zip(&statuses) {
                         entry.status = *status;
@@ -1142,7 +1209,7 @@ mod tests {
                 Ok(())
             });
             assert_eq!(result.unwrap(), expected, "children={statuses:?}");
-            assert_eq!(calls, 2);
+            assert_eq!(calls, 3);
         }
     }
 
@@ -1156,12 +1223,18 @@ mod tests {
             let mut calls = 0;
             let result = sync_status_with(|info, _| {
                 calls += 1;
+                if calls == 1 {
+                    return Err(Error::Io(
+                        "query sync_file status",
+                        io::Error::from_raw_os_error(22),
+                    ));
+                }
                 info.status = 1;
                 info.count = count;
                 Ok(())
             });
             assert!(matches!(result, Err(Error::Contract(_))));
-            assert_eq!(calls, 1);
+            assert_eq!(calls, 2);
         }
     }
 
@@ -1172,32 +1245,25 @@ mod tests {
             sync_status_with(|info, entries| {
                 calls += 1;
                 info.status = 1;
-                if calls == 1 {
-                    info.count = 3;
-                } else {
-                    assert_eq!(entries.len(), 3);
-                    info.count = 1;
-                    entries[0].status = 1;
-                    // The unused initialized tail remains pending; it must not
-                    // suppress success after chain predecessors are removed.
-                    assert_eq!(entries[1].status, 0);
-                }
+                info.count = 1;
+                entries[0].status = 1;
+                // Unused tail stays pending; it must not suppress success.
+                assert_eq!(entries[1].status, 0);
                 Ok(())
             })
             .unwrap(),
             1
         );
-        assert_eq!(calls, 2);
+        assert_eq!(calls, 1);
     }
 
     #[test]
-    fn sync_status_count_growth_empty_or_second_ioctl_error_never_succeeds() {
-        for returned_count in [0, 2] {
-            let mut calls = 0;
+    fn sync_status_count_growth_empty_or_ioctl_error_never_succeeds() {
+        let too_large = u32::try_from(INLINE_FENCES + 1).unwrap();
+        for returned_count in [0, too_large] {
             let result = sync_status_with(|info, _| {
-                calls += 1;
                 info.status = 1;
-                info.count = if calls == 1 { 1 } else { returned_count };
+                info.count = returned_count;
                 Ok(())
             });
             assert!(matches!(result, Err(Error::Contract(_))));
@@ -1205,7 +1271,7 @@ mod tests {
         let mut calls = 0;
         let result = sync_status_with(|info, _| {
             calls += 1;
-            if calls == 2 {
+            if calls == 1 || calls == 3 {
                 // Linux rejects a supplied array smaller than its count.
                 return Err(Error::Io(
                     "query sync_file status",
@@ -1213,24 +1279,20 @@ mod tests {
                 ));
             }
             info.status = 1;
-            info.count = 1;
+            info.count = 10;
             Ok(())
         });
         assert!(matches!(result, Err(Error::Io(_, _))));
-        assert_eq!(calls, 2);
+        assert_eq!(calls, 3);
     }
 
     #[test]
     fn sync_status_summary_pending_stays_pending_despite_later_child_completion() {
-        let mut calls = 0;
         assert_eq!(
             sync_status_with(|info, entries| {
-                calls += 1;
                 info.count = 1;
-                info.status = i32::from(calls == 1);
-                if calls == 2 {
-                    entries[0].status = 1;
-                }
+                info.status = 0;
+                entries[0].status = 1;
                 Ok(())
             })
             .unwrap(),

@@ -2993,20 +2993,18 @@ unsafe fn slot_get(
     Ok(slot)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "records pre-barrier, compute bind/push/dispatch, and post-barrier sequence in exact order"
-)]
-unsafe fn record_decode(
-    d: &DeviceState,
-    cb: VkCommandBuffer,
-    j: &DecodeJob,
-    pipe: VkPipeline,
-    pl: VkPipelineLayout,
-    s: &AstcSlot,
-) {
+fn jobs_overlap_subresource(a: &DecodeJob, b: &DecodeJob) -> bool {
+    if !Arc::ptr_eq(&a.ai, &b.ai) || a.mip != b.mip {
+        return false;
+    }
+    let a_end = a.base.saturating_add(a.count);
+    let b_end = b.base.saturating_add(b.count);
+    a.base < b_end && b.base < a_end
+}
+
+fn pre_barriers_for(j: &DecodeJob) -> [VkImageMemoryBarrier; 2] {
     let ai = &j.ai;
-    let pre = [
+    [
         VkImageMemoryBarrier {
             sType: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             pNext: std::ptr::null(),
@@ -3043,76 +3041,12 @@ unsafe fn record_decode(
                 layerCount: j.count,
             },
         },
-    ];
-    let barrier_fn = d.xl.CmdPipelineBarrier.expect("CmdPipelineBarrier");
-    // SAFETY: pre-decode barrier transitioning block + decoded images to GENERAL.
-    unsafe {
-        barrier_fn(
-            cb,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            0,
-            0,
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            2,
-            pre.as_ptr(),
-        );
-    }
-    // SAFETY: binding decoder compute pipeline.
-    unsafe {
-        d.cs.CmdBindPipeline.expect("CmdBindPipeline")(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-    }
-    // SAFETY: binding decoder descriptor set 0.
-    unsafe {
-        d.cs.CmdBindDescriptorSets.expect("CmdBindDescriptorSets")(
-            cb,
-            VK_PIPELINE_BIND_POINT_COMPUTE,
-            pl,
-            0,
-            1,
-            &raw const s.set,
-            0,
-            std::ptr::null(),
-        );
-    }
-    let push_fn = d.cs.CmdPushConstants.expect("CmdPushConstants");
-    let dispatch_fn = d.cs.CmdDispatch.expect("CmdDispatch");
-    if ai.e.family == CompressionFamily::Astc {
-        let pc = astc_push_constants(ai.e.bw, ai.e.bh, j.x, j.y, j.w, j.h);
-        // SAFETY: pushing 20-byte ASTC push constants.
-        unsafe {
-            push_fn(
-                cb,
-                pl,
-                VK_SHADER_STAGE_COMPUTE_BIT,
-                0,
-                ASTC_PUSH_SIZE,
-                pc.as_ptr().cast(),
-            );
-        }
-        let g = astc_dispatch_groups(ai.e.bw, ai.e.bh, j.w, j.h, j.count);
-        // SAFETY: dispatching ASTC decode workgroups.
-        unsafe { dispatch_fn(cb, g[0], g[1], g[2]) };
-    } else {
-        let pc = etc2_push_constants(j.x, j.y, j.w, j.h);
-        // SAFETY: pushing 16-byte ETC2/EAC push constants.
-        unsafe {
-            push_fn(
-                cb,
-                pl,
-                VK_SHADER_STAGE_COMPUTE_BIT,
-                0,
-                ETC2_PUSH_SIZE,
-                pc.as_ptr().cast(),
-            );
-        }
-        let g = etc2_dispatch_groups(j.w, j.h, j.count);
-        // SAFETY: dispatching ETC2/EAC decode workgroups.
-        unsafe { dispatch_fn(cb, g[0], g[1], g[2]) };
-    }
-    let post = [
+    ]
+}
+
+fn post_barriers_for(j: &DecodeJob) -> [VkImageMemoryBarrier; 2] {
+    let ai = &j.ai;
+    [
         VkImageMemoryBarrier {
             sType: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             pNext: std::ptr::null(),
@@ -3149,8 +3083,106 @@ unsafe fn record_decode(
                 layerCount: j.count,
             },
         },
-    ];
-    // SAFETY: post-decode barrier restoring app's layout and chaining into TRANSFER scope.
+    ]
+}
+
+/// Record one wave of disjoint-subresource decode jobs behind a single pair of
+/// batched `TRANSFER <-> COMPUTE` image barriers, skipping redundant pipeline binds.
+unsafe fn record_decode_wave(
+    d: &DeviceState,
+    cb: VkCommandBuffer,
+    wave: &[(&DecodeJob, VkPipeline, VkPipelineLayout, AstcSlot)],
+    pre_buf: &mut Vec<VkImageMemoryBarrier>,
+    post_buf: &mut Vec<VkImageMemoryBarrier>,
+) {
+    pre_buf.clear();
+    post_buf.clear();
+    for &(j, _, _, _) in wave {
+        pre_buf.extend_from_slice(&pre_barriers_for(j));
+        post_buf.extend_from_slice(&post_barriers_for(j));
+    }
+    let barrier_fn = d.xl.CmdPipelineBarrier.expect("CmdPipelineBarrier");
+    let pre_n = u32::try_from(pre_buf.len()).unwrap_or(u32::MAX);
+    // SAFETY: batched pre-decode barriers transitioning all wave subresources to GENERAL.
+    unsafe {
+        barrier_fn(
+            cb,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0,
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            pre_n,
+            pre_buf.as_ptr(),
+        );
+    }
+
+    let bind_pipe = d.cs.CmdBindPipeline.expect("CmdBindPipeline");
+    let bind_sets = d.cs.CmdBindDescriptorSets.expect("CmdBindDescriptorSets");
+    let push_fn = d.cs.CmdPushConstants.expect("CmdPushConstants");
+    let dispatch_fn = d.cs.CmdDispatch.expect("CmdDispatch");
+    let mut last_pipe: Option<u64> = None;
+
+    for &(j, pipe, pl, ref s) in wave {
+        let pipe_key = nd_to_u64(pipe);
+        if last_pipe != Some(pipe_key) {
+            // SAFETY: binding decoder compute pipeline.
+            unsafe { bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe) };
+            last_pipe = Some(pipe_key);
+        }
+        // SAFETY: binding decoder descriptor set 0.
+        unsafe {
+            bind_sets(
+                cb,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                pl,
+                0,
+                1,
+                &raw const s.set,
+                0,
+                std::ptr::null(),
+            );
+        }
+        let ai = &j.ai;
+        if ai.e.family == CompressionFamily::Astc {
+            let pc = astc_push_constants(ai.e.bw, ai.e.bh, j.x, j.y, j.w, j.h);
+            // SAFETY: pushing 20-byte ASTC push constants.
+            unsafe {
+                push_fn(
+                    cb,
+                    pl,
+                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    0,
+                    ASTC_PUSH_SIZE,
+                    pc.as_ptr().cast(),
+                );
+            }
+            let g = astc_dispatch_groups(ai.e.bw, ai.e.bh, j.w, j.h, j.count);
+            // SAFETY: dispatching ASTC decode workgroups.
+            unsafe { dispatch_fn(cb, g[0], g[1], g[2]) };
+        } else {
+            let pc = etc2_push_constants(j.x, j.y, j.w, j.h);
+            // SAFETY: pushing 16-byte ETC2/EAC push constants.
+            unsafe {
+                push_fn(
+                    cb,
+                    pl,
+                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    0,
+                    ETC2_PUSH_SIZE,
+                    pc.as_ptr().cast(),
+                );
+            }
+            let g = etc2_dispatch_groups(j.w, j.h, j.count);
+            // SAFETY: dispatching ETC2/EAC decode workgroups.
+            unsafe { dispatch_fn(cb, g[0], g[1], g[2]) };
+        }
+    }
+
+    let post_n = u32::try_from(post_buf.len()).unwrap_or(u32::MAX);
+    // SAFETY: batched post-decode barriers restoring layouts and chaining into TRANSFER scope.
     unsafe {
         barrier_fn(
             cb,
@@ -3161,15 +3193,15 @@ unsafe fn record_decode(
             std::ptr::null(),
             0,
             std::ptr::null(),
-            2,
-            post.as_ptr(),
+            post_n,
+            post_buf.as_ptr(),
         );
     }
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "validates queue capabilities, initializes decoder lazily, dispatches jobs, and restores compute state"
+    reason = "validates queue capabilities, initializes decoder lazily, batches decode waves, and restores compute state"
 )]
 unsafe fn decode_jobs(d: &DeviceState, cb: VkCommandBuffer, jobs: &[DecodeJob], who: &str) {
     if jobs.is_empty() {
@@ -3263,15 +3295,31 @@ unsafe fn decode_jobs(d: &DeviceState, cb: VkCommandBuffer, jobs: &[DecodeJob], 
         }
     }
 
+    // Partition active jobs into waves whose subresources do not overlap so
+    // mipmap chains and array/cubemap uploads emit one pre-barrier and one
+    // post-barrier instead of 2 barriers per region, while same-subresource
+    // partial updates stay strictly ordered.
+    let mut wave: Vec<(&DecodeJob, VkPipeline, VkPipelineLayout, AstcSlot)> =
+        Vec::with_capacity(jobs.len());
+    let mut pre_buf: Vec<VkImageMemoryBarrier> = Vec::with_capacity(jobs.len() * 2);
+    let mut post_buf: Vec<VkImageMemoryBarrier> = Vec::with_capacity(jobs.len() * 2);
     let mut any = false;
+
     for (j, prep) in jobs.iter().zip(prepared.iter()) {
         if let Some((pipe, pl, slot)) = *prep
             && j.w > 0
             && j.h > 0
             && j.count > 0
         {
-            // SAFETY: `pipe`, `pl`, and `slot` are valid ICD objects on `d.handle`.
-            unsafe { record_decode(d, cb, j, pipe, pl, &slot) };
+            if wave
+                .iter()
+                .any(|&(prev, _, _, _)| jobs_overlap_subresource(prev, j))
+            {
+                // SAFETY: `wave` entries hold valid ICD objects on `d.handle`.
+                unsafe { record_decode_wave(d, cb, &wave, &mut pre_buf, &mut post_buf) };
+                wave.clear();
+            }
+            wave.push((j, pipe, pl, slot));
             any = true;
             log_trace!(
                 "{who}: {} image 0x{:x} mip {} layers {}+{} texels ({},{}) {}x{} decoded in \
@@ -3287,6 +3335,10 @@ unsafe fn decode_jobs(d: &DeviceState, cb: VkCommandBuffer, jobs: &[DecodeJob], 
                 j.h
             );
         }
+    }
+    if !wave.is_empty() {
+        // SAFETY: `wave` entries hold valid ICD objects on `d.handle`.
+        unsafe { record_decode_wave(d, cb, &wave, &mut pre_buf, &mut post_buf) };
     }
     if any {
         // SAFETY: restoring app compute state after our decode dispatches.

@@ -10,8 +10,8 @@ use std::{ffi::c_void, sync::atomic::Ordering};
 
 use hal_logic::{
     cmdstate::{
-        BoundCompute, CmdComputeState, PushDescVariant, PushWritePayload, ShadowedCallKind,
-        ShadowedPushWrite, WritePayloadKind, classify_write_type,
+        BoundCompute, CS_MAX_SETS, CmdComputeState, PushDescVariant, PushWritePayload,
+        ShadowedCallKind, ShadowedPushWrite, WritePayloadKind, classify_write_type,
     },
     ext::InterceptKind,
 };
@@ -157,23 +157,25 @@ unsafe fn record_bind(
     ndyn: u32,
     dyn_off: *const u32,
 ) {
-    let sets_vec = if count == 0 || sets.is_null() {
-        Vec::new()
+    let sets_slice = if count == 0 || sets.is_null() {
+        &[]
     } else {
         // SAFETY: `sets` has `count` entries.
         unsafe { std::slice::from_raw_parts(sets, usize_from_u32(count)) }
-            .iter()
-            .map(|&s| nd_to_u64(s))
-            .collect()
     };
-    let dyn_vec = if ndyn == 0 || dyn_off.is_null() {
-        Vec::new()
+    let dyn_slice = if ndyn == 0 || dyn_off.is_null() {
+        &[]
     } else {
         // SAFETY: `dyn_off` has `ndyn` entries.
-        unsafe { std::slice::from_raw_parts(dyn_off, usize_from_u32(ndyn)) }.to_vec()
+        unsafe { std::slice::from_raw_parts(dyn_off, usize_from_u32(ndyn)) }
     };
     with_cs(e, |s| {
-        s.record_bind_sets(nd_to_u64(layout), first, sets_vec, dyn_vec);
+        s.record_bind_sets_from(
+            nd_to_u64(layout),
+            first,
+            sets_slice.iter().map(|&set| nd_to_u64(set)),
+            dyn_slice,
+        );
     });
 }
 
@@ -223,19 +225,19 @@ unsafe fn record_db_offsets(
 ) {
     let c = usize_from_u32(count);
     let indices = if c == 0 || idx.is_null() {
-        Vec::new()
+        &[]
     } else {
         // SAFETY: `idx` has `count` entries.
-        unsafe { std::slice::from_raw_parts(idx, c) }.to_vec()
+        unsafe { std::slice::from_raw_parts(idx, c) }
     };
     let offsets = if c == 0 || off.is_null() {
-        Vec::new()
+        &[]
     } else {
         // SAFETY: `off` has `count` entries.
-        unsafe { std::slice::from_raw_parts(off, c) }.to_vec()
+        unsafe { std::slice::from_raw_parts(off, c) }
     };
     with_cs(e, |s| {
-        s.record_db_offsets(nd_to_u64(layout), first, indices, offsets);
+        s.record_db_offsets_slice(nd_to_u64(layout), first, indices, offsets);
     });
 }
 
@@ -313,8 +315,11 @@ pub(crate) unsafe fn restore(d: &DeviceState, cb: VkCommandBuffer, who: &str) {
                 dynamic_offsets,
             } => {
                 if let Some(f) = d.cs.CmdBindDescriptorSets {
-                    let vk_sets: Vec<VkDescriptorSet> =
-                        sets.iter().map(|&k| u64_to_nd(k)).collect();
+                    let mut vk_sets = [nd_null::<VkDescriptorSet>(); CS_MAX_SETS];
+                    let nsets = sets.len().min(CS_MAX_SETS);
+                    for (dst, &src) in vk_sets.iter_mut().zip(sets.iter()).take(nsets) {
+                        *dst = u64_to_nd(src);
+                    }
                     let ndyn = u32::try_from(dynamic_offsets.len()).unwrap_or(u32::MAX);
                     // SAFETY: replaying shadowed compute descriptor set bindings.
                     unsafe {

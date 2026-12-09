@@ -11,8 +11,9 @@ use nv_rm_abi::{NV_RM_EXEC_INCOMPLETE, NV_RM_EXEC_NO_PREFETCH, NvRmExec};
 use nv_rm_core::conv::{const_u32_from_usize, usize_from_u32};
 use nvrm_logic::emit::{
     ClearSurfacesParams, ColorTargetDesc, StencilTargetDesc, ZsTargetDesc, emit_clear_surfaces,
-    emit_color_target as emit_color_target_hw, emit_ct_select, emit_render_wfi, emit_surface_clip,
-    emit_zs_target as emit_zs_target_hw, pascal_a_clear_begin_dw, pascal_a_clear_end_dw,
+    emit_color_target as emit_color_target_hw, emit_ct_select, emit_surface_clip, emit_zcull_clear,
+    emit_zcull_disable, emit_zcull_setup, emit_zs_target as emit_zs_target_hw,
+    pascal_a_clear_begin_dw, pascal_a_clear_end_dw,
 };
 use nvrm_logic::mthd::class;
 use nvrm_logic::push::PushSink;
@@ -22,24 +23,27 @@ use nvrm_logic::state::{
     NUM_SHADER_STAGES, PUSH_BATCH_MAX_CHUNKS, PUSH_MEM_MAX_B, PUSH_SIZE_B, SeqTokenRing,
     TexSlotTable,
 };
+use nvrm_logic::zcull::{ZcullDeviceInfo, ZcullRegion, ZcullZFormat};
 use nvrm_sys::{
     MESA_SHADER_FRAGMENT, NIL_IMAGE_DIM_3D, PIPE_BIND_RENDER_TARGET, PIPE_BUFFER,
     PIPE_CLEAR_COLOR0, PIPE_CLEAR_DEPTH, PIPE_CLEAR_STENCIL, PIPE_FD_TYPE_NATIVE_SYNC,
-    PIPE_FORMAT_S8_UINT, PIPE_MASK_S, PIPE_MASK_Z, PIPE_MAX_ATTRIBS, PIPE_TEXTURE_2D,
-    blitter_context, nil_format_to_color_target, nil_format_to_depth_stencil,
-    nil_image_level_extent_sa, nil_image_level_z_offset_B, nvrm_mesa_pipe_resource_reference,
-    nvrm_mesa_pipe_sampler_view_reference, nvrm_mesa_pipe_so_target_reference,
-    nvrm_mesa_pipe_vertex_buffer_reference, nvrm_mesa_u_default_resource_release,
-    nvrm_mesa_u_default_sampler_view_release, os_dupfd_cloexec, pipe_blend_color, pipe_blend_state,
-    pipe_clip_state, pipe_constant_buffer, pipe_context, pipe_depth_stencil_alpha_state,
-    pipe_fd_type, pipe_fence_handle, pipe_framebuffer_state, pipe_poly_stipple, pipe_query,
-    pipe_rasterizer_state, pipe_reference, pipe_render_cond_flag, pipe_resource, pipe_sampler_view,
-    pipe_scissor_state, pipe_screen, pipe_shader_buffer, pipe_stencil_ref,
-    pipe_stream_output_target, pipe_surface, pipe_vertex_buffer, pipe_viewport_state,
-    u_upload_create_default, u_upload_destroy, util_blitter_blit, util_blitter_clear_depth_stencil,
-    util_blitter_create, util_blitter_default_dst_texture, util_blitter_destroy,
-    util_blitter_is_blit_supported, util_blitter_stencil_fallback, util_copy_framebuffer_state,
-    util_unreference_framebuffer_state,
+    PIPE_FORMAT_S8_UINT, PIPE_FORMAT_S8_UINT_Z24_UNORM, PIPE_FORMAT_X8Z24_UNORM,
+    PIPE_FORMAT_Z16_UNORM, PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_Z24X8_UNORM,
+    PIPE_FORMAT_Z32_FLOAT, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, PIPE_MASK_S, PIPE_MASK_Z,
+    PIPE_MAX_ATTRIBS, PIPE_TEXTURE_2D, blitter_context, nil_format_to_color_target,
+    nil_format_to_depth_stencil, nil_image_level_extent_sa, nil_image_level_z_offset_B,
+    nvrm_mesa_pipe_resource_reference, nvrm_mesa_pipe_sampler_view_reference,
+    nvrm_mesa_pipe_so_target_reference, nvrm_mesa_pipe_vertex_buffer_reference,
+    nvrm_mesa_u_default_resource_release, nvrm_mesa_u_default_sampler_view_release,
+    os_dupfd_cloexec, pipe_blend_color, pipe_blend_state, pipe_clip_state, pipe_constant_buffer,
+    pipe_context, pipe_depth_stencil_alpha_state, pipe_fd_type, pipe_fence_handle,
+    pipe_framebuffer_state, pipe_poly_stipple, pipe_query, pipe_rasterizer_state, pipe_reference,
+    pipe_render_cond_flag, pipe_resource, pipe_sampler_view, pipe_scissor_state, pipe_screen,
+    pipe_shader_buffer, pipe_stencil_ref, pipe_stream_output_target, pipe_surface,
+    pipe_vertex_buffer, pipe_viewport_state, u_upload_create_default, u_upload_destroy,
+    util_blitter_blit, util_blitter_clear_depth_stencil, util_blitter_create,
+    util_blitter_default_dst_texture, util_blitter_destroy, util_blitter_is_blit_supported,
+    util_blitter_stencil_fallback, util_copy_framebuffer_state, util_unreference_framebuffer_state,
 };
 
 use crate::bo::{Bo, PendingShaderFree, bo_alloc, bo_free, submit_async, token_done, wait_token};
@@ -50,6 +54,7 @@ use crate::draw::{
     NvrmShader, NvrmVelems, draw_context_destroy, emit_sample_layout, init_draw_functions,
 };
 use crate::format::{blocksize, has_depth, has_stencil, short_name};
+use crate::handle::decompress_resource_in_place;
 use crate::object::{BaseObject, from_base, from_base_mut, into_base_ptr_box, take_from_base};
 use crate::query::{
     NvrmQuery, SO_SAVE_PRIM, emit_render_enable_state, init_query_functions, query_context_destroy,
@@ -221,6 +226,11 @@ pub(crate) struct NvrmContext {
     pub(crate) inval: Inval,
     pub(crate) shader_gen_seen: u64,
     pub(crate) cs_pools_seq: u64,
+    pub(crate) cs_batch_seq: u64,
+    pub(crate) cs_slm_va: u64,
+    pub(crate) cs_slm_per_tpc: u64,
+    pub(crate) zcull_active: bool,
+    pub(crate) gfx_dirty_for_compute: bool,
 
     // Queries & stream output
     pub(crate) occlusion_query: *mut NvrmQuery,
@@ -489,6 +499,8 @@ impl NvrmContext {
         reclaim_shader_ranges(screen);
 
         self.dirty = Dirty::ALL;
+        self.zcull_active = false;
+        self.gfx_dirty_for_compute = false;
         self.seq_ring.record(self.flush_seq, self.last_token);
         self.flush_seq += 1;
         self.shadow_loaded = false;
@@ -813,6 +825,7 @@ fn emit_one_color_target(
             is_3d: img.dim == NIL_IMAGE_DIM_3D,
             layers,
             array_stride_b: img.array_stride_B,
+            compressed: res.compressed,
         }
     } else {
         let _: &NvrmResource = fb_linear_cbuf(s);
@@ -859,12 +872,13 @@ pub(crate) fn emit_zs_target(ctx: &mut NvrmContext, push: &mut PushGuard) {
         emit_zs_target_hw(push, cls_eng3d, None);
         return;
     }
-    let (tiled, separate_zs, tex_fmt, img, va, simg, sva) = {
+    let (tiled, separate_zs, compressed, tex_fmt, img, va, simg, sva) = {
         // SAFETY: `zs.texture` is a live `NvrmResource`.
         let r = unsafe { NvrmResource::from_pipe(zs.texture) };
         (
             r.tiled,
             r.separate_zs,
+            r.compressed,
             r.base.format(),
             r.image,
             r.bo.va,
@@ -921,6 +935,7 @@ pub(crate) fn emit_zs_target(ctx: &mut NvrmContext, push: &mut PushGuard) {
         first_layer,
         layers,
         stencil,
+        compressed,
     };
     emit_zs_target_hw(push, cls_eng3d, Some(&desc));
 }
@@ -969,6 +984,98 @@ fn clear_prepare_shadows(
     writes_shadows
 }
 
+fn zcull_format_for_pipe(fmt: nvrm_sys::pipe_format) -> Option<ZcullZFormat> {
+    match fmt {
+        PIPE_FORMAT_Z32_FLOAT | PIPE_FORMAT_Z32_FLOAT_S8X24_UINT => Some(ZcullZFormat::Float32),
+        PIPE_FORMAT_Z16_UNORM
+        | PIPE_FORMAT_Z24_UNORM_S8_UINT
+        | PIPE_FORMAT_Z24X8_UNORM
+        | PIPE_FORMAT_S8_UINT_Z24_UNORM
+        | PIPE_FORMAT_X8Z24_UNORM => Some(ZcullZFormat::FixedPoint),
+        _ => None,
+    }
+}
+
+fn zcull_device_info(screen: &NvrmScreen) -> Option<ZcullDeviceInfo> {
+    if !screen.info.has_zcull_info {
+        return None;
+    }
+    let z = screen.info.zcull_info;
+    Some(ZcullDeviceInfo {
+        width_align_pixels: z.width_align_pixels,
+        height_align_pixels: z.height_align_pixels,
+        pixel_squares_by_aliquots: z.pixel_squares_by_aliquots,
+        aliquot_total: z.aliquot_total,
+        zcull_region_byte_multiplier: z.zcull_region_byte_multiplier,
+        zcull_region_header_size: z.zcull_region_header_size,
+        zcull_subregion_header_size: z.zcull_subregion_header_size,
+        subregion_count: z.subregion_count,
+        subregion_width_align_pixels: z.subregion_width_align_pixels,
+        subregion_height_align_pixels: z.subregion_height_align_pixels,
+    })
+}
+
+fn compute_clear_zcull_plan(
+    ctx: &NvrmContext,
+    zc_dev: Option<ZcullDeviceInfo>,
+    clear_z: bool,
+    rect: [u32; 4],
+    zs_layers: u32,
+    zs_samples: u8,
+) -> Option<(ZcullRegion, ZcullZFormat)> {
+    let w = ctx.fb.width;
+    let h = ctx.fb.height;
+    let full_rect = rect == [0, 0, w, h] && w > 0 && h > 0;
+    if !clear_z || !full_rect || zs_layers != 1 || zs_samples > 1 || !ctx.cond_query.is_null() {
+        return None;
+    }
+    let zs_fmt = ctx.fb.zsbuf.format();
+    zc_dev
+        .zip(zcull_format_for_pipe(zs_fmt))
+        .and_then(|(dev, zfmt)| ZcullRegion::new(&dev, 0, 0, w, h).map(|r| (r, zfmt)))
+}
+
+fn emit_clear_state_and_surfaces(
+    ctx: &mut NvrmContext,
+    cls_eng3d: u16,
+    dw: u32,
+    writes_shadows: bool,
+    zcull_plan: Option<(ZcullRegion, ZcullZFormat)>,
+    params: &ClearSurfacesParams,
+) {
+    let mut push = ctx.push_begin(dw);
+    if ctx.dirty.intersects(Dirty::FB) {
+        emit_color_target(ctx, &mut push);
+        emit_zs_target(ctx, &mut push);
+        emit_sample_layout(ctx, &mut push);
+        ctx.dirty.remove(Dirty::FB);
+        ctx.inval.insert(Inval::TEX_DATA);
+        if zcull_plan.is_none() {
+            emit_zcull_disable(&mut push);
+            ctx.zcull_active = false;
+        }
+    } else if writes_shadows {
+        ctx.shadow_written = true;
+    }
+    if ctx.dirty.intersects(Dirty::COND) {
+        emit_render_enable_state(ctx, &mut push);
+        ctx.dirty.remove(Dirty::COND);
+    }
+    if let Some((ref region, zfmt)) = zcull_plan {
+        emit_zcull_setup(&mut push, region, zfmt);
+    } else if params.clear_z && ctx.zcull_active {
+        emit_zcull_disable(&mut push);
+        ctx.zcull_active = false;
+    }
+    emit_clear_surfaces(&mut push, cls_eng3d, params);
+    if zcull_plan.is_some() {
+        emit_zcull_clear(&mut push);
+        ctx.zcull_active = true;
+    }
+    ctx.push_end(push);
+    ctx.gfx_dirty_for_compute = true;
+}
+
 extern "C" fn clear_cb(
     pctx: *mut pipe_context,
     buffers: c_uint,
@@ -982,10 +1089,11 @@ extern "C" fn clear_cb(
     nv_ffi::guard_or_abort::<Diag, _>("nvrm_clear", || {
         // SAFETY: `pctx` is a live `NvrmContext`.
         let ctx = unsafe { NvrmContext::from_pipe_mut(pctx) };
-        // SAFETY: `ctx.base.screen` is live.
-        let cls_eng3d = unsafe { NvrmScreen::from_pipe(ctx.base.screen) }
-            .info
-            .cls_eng3d;
+        let (cls_eng3d, zc_dev) = {
+            // SAFETY: `ctx.base.screen` is live.
+            let screen = unsafe { NvrmScreen::from_pipe(ctx.base.screen) };
+            (screen.info.cls_eng3d, zcull_device_info(screen))
+        };
 
         let nr_cbufs = u32::from(ctx.fb.nr_cbufs);
         let mut color_mask = 0u32;
@@ -1013,6 +1121,12 @@ extern "C" fn clear_cb(
         } else {
             0
         };
+        let zs_samples = if zs_tex.is_null() {
+            1
+        } else {
+            // SAFETY: `zs_tex` is a live `pipe_resource`.
+            unsafe { (*zs_tex).nr_samples }.max(1)
+        };
 
         let sc = if scissor.is_null() {
             None
@@ -1024,23 +1138,18 @@ extern "C" fn clear_cb(
         let prev_flush_seq = ctx.flush_seq;
         let writes_shadows = clear_prepare_shadows(ctx, color_mask, sc);
 
-        let dw = 400
-            + 2 * (color_layers_total + zs_layers)
-            + pascal_a_clear_begin_dw(cls_eng3d)
-            + pascal_a_clear_end_dw(cls_eng3d);
-        let mut push = ctx.push_begin(dw);
-        emit_render_wfi(&mut push);
-        emit_color_target(ctx, &mut push);
-        emit_zs_target(ctx, &mut push);
-        emit_sample_layout(ctx, &mut push);
-        emit_render_enable_state(ctx, &mut push);
-
         let w = ctx.fb.width;
         let h = ctx.fb.height;
         let rect = match sc {
             Some(s) => [s.minx, s.miny, s.maxx.min(w), s.maxy.min(h)],
             None => [0, 0, w, h],
         };
+        let zcull_plan =
+            compute_clear_zcull_plan(ctx, zc_dev, clear_z, rect, zs_layers, zs_samples);
+        let dw = 460
+            + 2 * (color_layers_total + zs_layers)
+            + pascal_a_clear_begin_dw(cls_eng3d)
+            + pascal_a_clear_end_dw(cls_eng3d);
         let color_ui = if color.is_null() {
             [0u32; 4]
         } else {
@@ -1065,13 +1174,10 @@ extern "C" fn clear_cb(
             clear_s,
             zs_layers,
         };
-        emit_clear_surfaces(&mut push, cls_eng3d, &params);
-        ctx.push_end(push);
-
+        emit_clear_state_and_surfaces(ctx, cls_eng3d, dw, writes_shadows, zcull_plan, &params);
         if !writes_shadows {
             ctx.shadow_written = prev_shadow_written && ctx.flush_seq == prev_flush_seq;
         }
-        ctx.dirty.insert(Dirty::FB);
     });
 }
 
@@ -1103,6 +1209,7 @@ extern "C" fn set_framebuffer_state_cb(
                 }
             }
         }
+        ctx.zcull_active = false;
         ctx.dirty.insert(Dirty::FB.union(Dirty::DSA_BLEND));
     });
 }
@@ -1301,7 +1408,23 @@ extern "C" fn invalidate_resource_cb(pctx: *mut pipe_context, res: *mut pipe_res
 extern "C" fn set_min_samples_cb(_p: *mut pipe_context, _m: c_uint) {}
 extern "C" fn set_clip_state_cb(_p: *mut pipe_context, _c: *const pipe_clip_state) {}
 extern "C" fn set_polygon_stipple_cb(_p: *mut pipe_context, _s: *const pipe_poly_stipple) {}
-extern "C" fn flush_resource_cb(_p: *mut pipe_context, _r: *mut pipe_resource) {}
+extern "C" fn flush_resource_cb(pctx: *mut pipe_context, pres: *mut pipe_resource) {
+    nv_ffi::guard_or_abort::<Diag, _>("nvrm_flush_resource", || {
+        if pctx.is_null() || pres.is_null() {
+            return;
+        }
+        // SAFETY: `pres` is a live `NvrmResource`.
+        let res = unsafe { NvrmResource::from_pipe_mut(pres) };
+        if !res.compressed {
+            return;
+        }
+        // SAFETY: `pctx` is a live `pipe_context`.
+        let pscreen = unsafe { (*pctx).screen };
+        // SAFETY: `pscreen` is a live `NvrmScreen`.
+        let screen = unsafe { NvrmScreen::from_pipe(pscreen) };
+        let _: bool = decompress_resource_in_place(screen, pctx, res);
+    });
+}
 
 extern "C" fn create_fence_fd_cb(
     _pctx: *mut pipe_context,
@@ -1561,6 +1684,11 @@ fn alloc_context_box() -> Box<NvrmContext> {
         inval: Inval::EMPTY,
         shader_gen_seen: 0,
         cs_pools_seq: 0,
+        cs_batch_seq: 0,
+        cs_slm_va: 0,
+        cs_slm_per_tpc: 0,
+        zcull_active: false,
+        gfx_dirty_for_compute: false,
         occlusion_query: core::ptr::null_mut(),
         queries_enabled: true,
         cond_query: core::ptr::null_mut(),

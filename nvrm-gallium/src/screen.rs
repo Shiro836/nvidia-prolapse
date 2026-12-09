@@ -172,6 +172,23 @@ fn init_device_info(ri: &NvRmInfo) -> nv_device_info {
     unsafe { nvrm_mesa_dev_info_init_shared_mem_sizes(&raw mut info) };
     // SAFETY: pure CPU cache line size query.
     info.nc_atom_size_B = u16::try_from(unsafe { util_cache_granularity() }).unwrap_or(64);
+    if ri.has_zcull_info != 0 {
+        info.zcull_info = nvrm_sys::nv_zcull_device_info {
+            width_align_pixels: ri.zcull.width_align_pixels,
+            height_align_pixels: ri.zcull.height_align_pixels,
+            pixel_squares_by_aliquots: ri.zcull.pixel_squares_by_aliquots,
+            aliquot_total: ri.zcull.aliquot_total,
+            zcull_region_byte_multiplier: ri.zcull.region_byte_multiplier,
+            zcull_region_header_size: ri.zcull.region_header_size,
+            zcull_subregion_header_size: ri.zcull.subregion_header_size,
+            subregion_count: ri.zcull.subregion_count,
+            subregion_width_align_pixels: ri.zcull.subregion_width_align_pixels,
+            subregion_height_align_pixels: ri.zcull.subregion_height_align_pixels,
+            ctxsw_size: ri.zcull_ctxsw_size,
+            ctxsw_align: ri.zcull_ctxsw_align,
+        };
+        info.has_zcull_info = true;
+    }
     info
 }
 
@@ -318,6 +335,8 @@ fn init_screen_caps(screen: &mut NvrmScreen) {
     caps.max_gs_invocations = 32;
     caps.glsl_feature_level = 130;
     caps.glsl_feature_level_compatibility = 120;
+    caps.map_unsynchronized_thread_safe = true;
+    caps.allow_mapped_buffers_during_execution = true;
     caps.essl_feature_level = 310;
     caps.constant_buffer_offset_alignment = 256;
     caps.min_map_buffer_alignment = 64;

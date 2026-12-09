@@ -67,6 +67,9 @@ struct WatchState {
     /// Number of the descriptor set the watcher built last, bumped under this
     /// lock each time it builds one.
     snapshot: u64,
+    /// Bumped whenever the set of watched descriptors changes so the poll loop
+    /// skips rebuilding/sorting its `fds` vector on wakeups that leave it intact.
+    fd_version: u64,
     /// The watcher is in poll on the descriptors of `snapshot`.
     polling: bool,
 }
@@ -81,6 +84,9 @@ struct CpuWait {
 impl WatchState {
     fn needs_host(&self) -> bool {
         !self.publish.is_empty() || !self.shared_gates.is_empty()
+    }
+    fn mark_fds_dirty(&mut self) {
+        self.fd_version = self.fd_version.wrapping_add(1);
     }
 }
 
@@ -144,7 +150,9 @@ impl Watcher {
         Ok(self.lock()?.host_fd.is_some())
     }
     pub(crate) fn set_host(&self, fd: RawFd) -> Result<()> {
-        self.lock()?.host_fd = Some(fd);
+        let mut state = self.lock()?;
+        state.host_fd = Some(fd);
+        state.mark_fds_dirty();
         Ok(())
     }
     /// Takes ownership of one reference to `slot`.
@@ -157,6 +165,7 @@ impl Watcher {
             }
         };
         state.gates.push((foreign, slot));
+        state.mark_fds_dirty();
         drop(state);
         self.wake();
         Ok(())
@@ -181,6 +190,7 @@ impl Watcher {
                 foreign: Arc::clone(&foreign),
                 waiters: 1,
             });
+            state.mark_fds_dirty();
             drop(state);
             self.wake();
         }
@@ -213,6 +223,7 @@ impl Watcher {
             return;
         }
         let retired = state.waits.remove(index);
+        state.mark_fds_dirty();
         if state.polling {
             // The poll in progress may hold this descriptor number. Any set
             // the watcher builds from now on excludes it, so waiting for the
@@ -247,6 +258,7 @@ impl Watcher {
         let mut state = self.lock()?;
         if !state.publish.iter().any(|s| Arc::ptr_eq(s, &shared)) {
             state.publish.push(shared);
+            state.mark_fds_dirty();
             drop(state);
             self.wake();
         }
@@ -268,6 +280,7 @@ impl Watcher {
             }
         };
         state.shared_gates.push((shared, target, slot));
+        state.mark_fds_dirty();
         drop(state);
         self.wake();
         Ok(())
@@ -355,6 +368,7 @@ impl Watcher {
         for (_, _, slot) in state.shared_gates.drain(..) {
             core.pool.release(slot);
         }
+        state.mark_fds_dirty();
         drop(state);
         if changed && let Err(error) = core.trigger.trigger() {
             diag!("RM publish device loss: {error}");
@@ -392,8 +406,10 @@ fn run(core: &Arc<Core>) {
     let watcher = &core.watcher;
     let mut readiness = Readiness::default();
     let mut fds: Vec<RawFd> = Vec::new();
+    let mut built_version: Option<u64> = None;
+    let mut host: Option<RawFd> = None;
     loop {
-        let host = {
+        let rebuild = {
             let mut state = match watcher.lock() {
                 Ok(state) => state,
                 Err(error) => {
@@ -405,19 +421,25 @@ fn run(core: &Arc<Core>) {
             if state.stop {
                 return;
             }
-            fds.clear();
-            fds.push(watcher.wake.as_raw_fd());
-            fds.extend(state.gates.iter().map(|(f, _)| f.raw_fd()));
-            fds.extend(state.waits.iter().map(|wait| wait.foreign.raw_fd()));
-            let host = state.host_fd.filter(|_| state.needs_host());
-            fds.extend(host);
+            let dirty = built_version != Some(state.fd_version);
+            if dirty {
+                fds.clear();
+                fds.push(watcher.wake.as_raw_fd());
+                fds.extend(state.gates.iter().map(|(f, _)| f.raw_fd()));
+                fds.extend(state.waits.iter().map(|wait| wait.foreign.raw_fd()));
+                host = state.host_fd.filter(|_| state.needs_host());
+                fds.extend(host);
+                built_version = Some(state.fd_version);
+            }
             state.snapshot = state.snapshot.wrapping_add(1);
             state.polling = true;
-            host
+            dirty
         };
         let polling = Polling(watcher);
-        fds.sort_unstable();
-        fds.dedup();
+        if rebuild {
+            fds.sort_unstable();
+            fds.dedup();
+        }
         // No timer: every source is a real descriptor (sync_files, RM HOST,
         // our eventfd). HUP/ERR on the RM HOST listener is device loss.
         // Unbounded on purpose (RUST.md §7): this is the watcher thread's idle
@@ -504,6 +526,7 @@ fn service(core: &Arc<Core>, readiness: &Readiness, host: Option<RawFd>) {
             continue;
         }
         let (foreign, slot) = state.gates.remove(index);
+        state.mark_fds_dirty();
         drop(foreign);
         if outcome == GateOutcome::Released {
             // Success only: release the GPU acquire, then drop our slot ref.
@@ -517,6 +540,7 @@ fn service(core: &Arc<Core>, readiness: &Readiness, host: Option<RawFd>) {
         core.pool.release(slot);
     }
     // CPU-wait interest: cache terminal status, wake waiters.
+    let waits_before = state.waits.len();
     state.waits.retain(|CpuWait { foreign, .. }| {
         if foreign.cached() != 0 {
             changed = true;
@@ -533,9 +557,13 @@ fn service(core: &Arc<Core>, readiness: &Readiness, host: Option<RawFd>) {
             }
         }
     });
+    if state.waits.len() != waits_before {
+        state.mark_fds_dirty();
+    }
     let host_event = host.is_some_and(|fd| readiness.observed(fd));
     let mut broadcast = false;
     if host_event || readiness.observed(watcher.wake.as_raw_fd()) {
+        let needed_host_before = state.needs_host();
         state.publish.retain(|shared| {
             match shared.refresh() {
                 Ok(published) => {
@@ -576,6 +604,9 @@ fn service(core: &Arc<Core>, readiness: &Readiness, host: Option<RawFd>) {
                 true
             }
         });
+        if state.needs_host() != needed_host_before {
+            state.mark_fds_dirty();
+        }
     }
     drop(state);
     // A failed broadcast delays other processes' waiters by at most one

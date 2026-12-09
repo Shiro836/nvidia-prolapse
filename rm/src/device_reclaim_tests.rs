@@ -196,9 +196,7 @@ fn lost_channel_fence_export_reports_device_lost() {
     let sem = create(&bridge, false, 0);
     let token = submit(&bridge, ctx, &[], &[], &[point(&sem, 0)]);
     assert_eq!(c::wait(&bridge, ctx, token, 5_000_000_000), 0);
-    queue_slot(&mut bridge.lock().unwrap().0.queues, ctx)
-        .unwrap()
-        .mark_lost_for_test();
+    bridge.with_queue(ctx, Queue::mark_lost_for_test).unwrap();
     assert_eq!(c::is_lost(&bridge), 0, "the device is not told yet");
     let mut fd = -1;
     assert_eq!(
@@ -240,9 +238,7 @@ fn latched_loss_frees_channels_blocked_on_an_acquire() {
             "blocked on the gate"
         );
     }
-    queue_slot(&mut bridge.lock().unwrap().0.queues, first)
-        .unwrap()
-        .mark_lost_for_test();
+    bridge.with_queue(first, Queue::mark_lost_for_test).unwrap();
     let start = Instant::now();
     assert_eq!(c::wait(&bridge, first, blocked[0], u64::MAX), -4);
     assert_eq!(c::check_status(&bridge), -4);
@@ -528,9 +524,7 @@ fn freed_memory_stays_mapped_until_the_gated_batch_retires() {
     let bridge = open(pci);
     let b: &Bridge = &bridge;
     let ctx = context(&bridge);
-    let channel = queue_ref(&bridge.lock().unwrap().0, ctx)
-        .unwrap()
-        .channel_class();
+    let channel = bridge.with_queue(ctx, |q| q.channel_class()).unwrap();
     assert!(
         crate::gpu::modern_host(channel).unwrap(),
         "fixture encodes Volta+ host methods"
@@ -767,7 +761,7 @@ fn concurrent_alloc_free_gated_submit_stress() {
                 }
                 assert_eq!(c::sync_reset(&b, &fence), 0);
             }
-            let last = queue_ref(&b.lock().unwrap().0, ctx).unwrap().last_token();
+            let last = b.queue_shared(ctx).unwrap().last_token();
             assert_eq!(c::wait(&b, ctx, last.get(), deadline), 0);
             for id in [gate, fence] {
                 assert_eq!(c::sync_destroy(&b, id), 0);
@@ -823,7 +817,7 @@ fn concurrent_alloc_free_gated_submit_stress() {
                 }
                 drop(fd);
             }
-            let last = queue_ref(&p.lock().unwrap().0, pctx).unwrap().last_token();
+            let last = p.queue_shared(pctx).unwrap().last_token();
             assert_eq!(c::wait(&p, pctx, last.get(), deadline), 0);
             for id in [gate, sem] {
                 assert_eq!(c::sync_destroy(&p, id), 0);
@@ -1169,13 +1163,13 @@ fn startup_sync_churn_every_exported_fence_signals() {
                 }
                 if frames.is_multiple_of(200) {
                     // Context churn (activity restarts recreate queues).
-                    let last = queue_ref(&b.lock().unwrap().0, ctx).unwrap().last_token();
+                    let last = b.queue_shared(ctx).unwrap().last_token();
                     assert_eq!(c::wait(&b, ctx, last.get(), 10_000_000_000), 0);
                     assert_eq!(c::context_destroy(&b, ctx), 0);
                     ctx = context(&b);
                 }
             }
-            let last = queue_ref(&b.lock().unwrap().0, ctx).unwrap().last_token();
+            let last = b.queue_shared(ctx).unwrap().last_token();
             assert_eq!(c::wait(&b, ctx, last.get(), 10_000_000_000), 0);
             for f in fences {
                 assert_eq!(c::sync_destroy(&b, f), 0);
@@ -1363,7 +1357,7 @@ fn every_submitted_batch_runs_without_a_later_doorbell() {
                 }
                 assert_eq!(c::sync_reset(&b, &fence), 0);
             }
-            let last = queue_ref(&b.lock().unwrap().0, ctx).unwrap().last_token();
+            let last = b.queue_shared(ctx).unwrap().last_token();
             assert_eq!(c::wait(&b, ctx, last.get(), 10_000_000_000), 0);
             assert_eq!(c::sync_destroy(&b, fence), 0);
             assert_eq!(c::context_destroy(&b, ctx), 0);
@@ -1486,7 +1480,7 @@ fn cpu_released_acquire_runs_without_a_doorbell_after_idle() {
                         stop.store(true, Ordering::SeqCst);
                     }
                 }
-                let last = queue_ref(&b.lock().unwrap().0, ctx).unwrap().last_token();
+                let last = b.queue_shared(ctx).unwrap().last_token();
                 assert_eq!(c::wait(&b, ctx, last.get(), 10_000_000_000), 0);
                 assert_eq!(c::sync_destroy(&b, gate), 0);
                 assert_eq!(c::context_destroy(&b, ctx), 0);
