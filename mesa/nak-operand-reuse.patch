@@ -1,0 +1,240 @@
+nak: assign SM70..SM120 operand reuse cache flags
+
+Enable bit 109 (!yield) and bits 122..126 (reuse_mask) encoding on SM120
+Blackwell (matching nvdisasm -b SM120 / nvcc -arch=sm_120) and add a post-
+delay per-block operand reuse assignment pass in calc_instr_deps.rs for
+verified non-uniform SM70+ ALU opcodes. Marks port p on an earlier GPR reader
+when a subsequent instruction within a short window reads the same unmodified
+GPR on the same hardware port, and keeps !yield set across the window.
+
+diff --git a/src/nouveau/compiler/nak/calc_instr_deps.rs b/src/nouveau/compiler/nak/calc_instr_deps.rs
+index 463e3f508bb..7b546153065 100644
+--- a/src/nouveau/compiler/nak/calc_instr_deps.rs
++++ b/src/nouveau/compiler/nak/calc_instr_deps.rs
+@@ -1174,6 +1174,7 @@ impl Shader<'_> {
+             for f in &mut self.functions {
+                 assign_barriers(f, self.sm);
+                 min_num_static_cycles += calc_delays(f, self.sm);
++                assign_reuse(f, self.sm);
+             }
+ 
+             if DEBUG.cycles() {
+@@ -1190,6 +1191,186 @@ impl Shader<'_> {
+     }
+ }
+ 
++/// Return the single-component GPR index of an operand eligible for the
++/// operand reuse cache, or `None` for RZ, uniform registers, immediates,
++/// constant buffers, and multi-register operands.
++fn reuse_gpr(src: &Src) -> Option<u32> {
++    match src.src_ref {
++        SrcRef::Reg(reg) if reg.file() == RegFile::GPR && reg.comps() == 1 => {
++            Some(reg.base_idx())
++        }
++        _ => None,
++    }
++}
++
++/// Map non-uniform SM70+ ALU operands to their hardware operand reuse cache
++/// ports (0 = srcA bit 122, 1 = srcB bit 123, 2 = srcC bit 124).
++/// FADD/HADD2 encode their second register operand on port 2; MOV encodes its
++/// source on port 1; all other listed ALU ops map src0..src2 to ports 0..2.
++fn sm70_reuse_ports(instr: &Instr) -> [Option<u32>; 3] {
++    if instr.is_uniform() {
++        return [None, None, None];
++    }
++    match &instr.op {
++        Op::FFma(op) => [
++            reuse_gpr(&op.srcs[0]),
++            reuse_gpr(&op.srcs[1]),
++            reuse_gpr(&op.srcs[2]),
++        ],
++        Op::HFma2(op) => [
++            reuse_gpr(&op.srcs[0]),
++            reuse_gpr(&op.srcs[1]),
++            reuse_gpr(&op.srcs[2]),
++        ],
++        Op::IMad(op) => [
++            reuse_gpr(&op.srcs[0]),
++            reuse_gpr(&op.srcs[1]),
++            reuse_gpr(&op.srcs[2]),
++        ],
++        Op::IAdd3(op) => [
++            reuse_gpr(&op.srcs[0]),
++            reuse_gpr(&op.srcs[1]),
++            reuse_gpr(&op.srcs[2]),
++        ],
++        Op::Lop3(op) => [
++            reuse_gpr(&op.srcs[0]),
++            reuse_gpr(&op.srcs[1]),
++            reuse_gpr(&op.srcs[2]),
++        ],
++        Op::Shf(op) => [
++            reuse_gpr(&op.low),
++            reuse_gpr(&op.shift),
++            reuse_gpr(&op.high),
++        ],
++        Op::Prmt(op) => [
++            reuse_gpr(&op.srcs[0]),
++            reuse_gpr(&op.sel),
++            reuse_gpr(&op.srcs[1]),
++        ],
++        Op::FAdd(op) => [reuse_gpr(&op.srcs[0]), None, reuse_gpr(&op.srcs[1])],
++        Op::HAdd2(op) => [reuse_gpr(&op.srcs[0]), None, reuse_gpr(&op.srcs[1])],
++        Op::FMul(op) => [reuse_gpr(&op.srcs[0]), reuse_gpr(&op.srcs[1]), None],
++        Op::HMul2(op) => [reuse_gpr(&op.srcs[0]), reuse_gpr(&op.srcs[1]), None],
++        Op::Sel(op) => [reuse_gpr(&op.srcs[0]), reuse_gpr(&op.srcs[1]), None],
++        Op::FMnMx(op) => [reuse_gpr(&op.srcs[0]), reuse_gpr(&op.srcs[1]), None],
++        Op::HMnMx2(op) => [reuse_gpr(&op.srcs[0]), reuse_gpr(&op.srcs[1]), None],
++        Op::IMnMx(op) => [reuse_gpr(&op.srcs[0]), reuse_gpr(&op.srcs[1]), None],
++        Op::FSetP(op) => [reuse_gpr(&op.srcs[0]), reuse_gpr(&op.srcs[1]), None],
++        Op::ISetP(op) => [reuse_gpr(&op.srcs[0]), reuse_gpr(&op.srcs[1]), None],
++        Op::Mov(op) => [None, reuse_gpr(&op.src), None],
++        _ => [None, None, None],
++    }
++}
++
++fn instr_writes_gpr(instr: &Instr, gpr: u32) -> bool {
++    for dst in instr.dsts() {
++        if let Dst::Reg(reg) = dst {
++            if reg.file() == RegFile::GPR {
++                let start = reg.base_idx();
++                let end = start + u32::from(reg.comps());
++                if gpr >= start && gpr < end {
++                    return true;
++                }
++            }
++        }
++    }
++    false
++}
++
++fn is_reuse_barrier_op(instr: &Instr) -> bool {
++    instr.is_branch()
++        || matches!(
++            &instr.op,
++            Op::Bar(_)
++                | Op::BSync(_)
++                | Op::BSSy(_)
++                | Op::Kill(_)
++                | Op::Exit(_)
++                | Op::DepBar(_)
++                | Op::MemBar(_)
++        )
++}
++
++/// Assign SM70+ operand reuse cache flags within each basic block.
++///
++/// Marks port `p` on an earlier reader when a subsequent instruction within a
++/// short window reads the same unmodified GPR on the same hardware port, and
++/// sets bit 109 (!yield) across the intervening instructions so the warp does
++/// not yield and flush the reuse buffer before the hit.
++fn assign_reuse(f: &mut Function, sm: &ShaderModelInfo) {
++    if sm.sm() < 70 {
++        return;
++    }
++
++    const MAX_LOOKAHEAD: usize = 4;
++    const MAX_PORT_EVICTS: usize = 2;
++
++    for b in &mut f.blocks {
++        let n = b.instrs.len();
++        let ports: Vec<[Option<u32>; 3]> =
++            b.instrs.iter().map(sm70_reuse_ports).collect();
++
++        for i in 0..n {
++            if !b.instrs[i].pred.is_true()
++                || b.instrs[i].deps.wt_bar_mask != 0
++                || b.instrs[i].deps.delay == 0
++                || b.instrs[i].deps.delay > 6
++                || is_reuse_barrier_op(&b.instrs[i])
++            {
++                continue;
++            }
++
++            let mut matched_end = 0usize;
++            for p in 0..3 {
++                let Some(gpr) = ports[i][p] else {
++                    continue;
++                };
++                if instr_writes_gpr(&b.instrs[i], gpr) {
++                    continue;
++                }
++
++                let mut evicts = 0usize;
++                let end = usize::min(i + 1 + MAX_LOOKAHEAD, n);
++                for j in (i + 1)..end {
++                    let next = &b.instrs[j];
++                    if is_reuse_barrier_op(next) || next.deps.wt_bar_mask != 0 {
++                        break;
++                    }
++
++                    if next.pred.is_true() && ports[j][p] == Some(gpr) {
++                        b.instrs[i].deps.add_reuse(p as u8);
++                        if j > matched_end {
++                            matched_end = j;
++                        }
++                        break;
++                    }
++
++                    if instr_writes_gpr(next, gpr) {
++                        break;
++                    }
++
++                    if let Some(other_gpr) = ports[j][p] {
++                        if other_gpr != gpr {
++                            evicts += 1;
++                            if evicts >= MAX_PORT_EVICTS {
++                                break;
++                            }
++                        }
++                    }
++
++                    if next.deps.delay > 6 {
++                        break;
++                    }
++                }
++            }
++
++            for k in i..matched_end {
++                b.instrs[k].deps.set_yield(true);
++            }
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/src/nouveau/compiler/nak/ir.rs b/src/nouveau/compiler/nak/ir.rs
+index 612a7df9ae7..3f560a309dd 100644
+--- a/src/nouveau/compiler/nak/ir.rs
++++ b/src/nouveau/compiler/nak/ir.rs
+@@ -8781,7 +8781,6 @@ impl InstrDeps {
+         self.wt_bar_mask |= bar_mask;
+     }
+ 
+-    #[allow(dead_code)]
+     pub fn add_reuse(&mut self, idx: u8) {
+         assert!(idx < 6);
+         self.reuse_mask |= 1_u8 << idx;
+diff --git a/src/nouveau/compiler/nak/sm70_encode.rs b/src/nouveau/compiler/nak/sm70_encode.rs
+index 8fd721ac2f7..5a436c70b6b 100644
+--- a/src/nouveau/compiler/nak/sm70_encode.rs
++++ b/src/nouveau/compiler/nak/sm70_encode.rs
+@@ -310,13 +310,11 @@ impl SM70Encoder<'_> {
+ 
+     fn set_instr_deps(&mut self, deps: &InstrDeps) {
+         self.set_field(105..109, deps.delay);
++        self.set_bit(109, deps.yld);
+         self.set_field(110..113, deps.wr_bar().unwrap_or(7));
+         self.set_field(113..116, deps.rd_bar().unwrap_or(7));
+         self.set_field(116..122, deps.wt_bar_mask);
+-        if self.sm < 120 {
+-            self.set_bit(109, deps.yld);
+-            self.set_field(122..126, deps.reuse_mask);
+-        }
++        self.set_field(122..126, deps.reuse_mask);
+     }
+ }
+ 

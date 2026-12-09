@@ -288,6 +288,12 @@ NVK_PATCHES = (
     # RM compression eligibility for Blackwell separate_zs and generic-kind
     # Turing..Ada depth images.
     "nvk-rm-compress-separate-zs.patch",
+    # SM70..SM120 operand reuse cache (.reuse) assignment pass and SM120
+    # encoding of !yield + reuse_mask.
+    "nak-operand-reuse.patch",
+    # Lower SPIR-V RelaxedPrecision to native FP16 (HFMA2/HADD2/HMUL2/F2FP) on
+    # SM75+, plus opt-in NVK_TURBO_FP16=1 fragment FP16 promotion.
+    "nvk-relaxed-precision-fp16.patch",
 )
 
 NVK_PATCH_LIST = [HERE / name for name in NVK_PATCHES]
