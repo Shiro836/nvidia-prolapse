@@ -11,8 +11,8 @@ use nv_rm_abi::{NV_RM_EXEC_INCOMPLETE, NV_RM_EXEC_NO_PREFETCH, NvRmExec};
 use nv_rm_core::conv::{const_u32_from_usize, usize_from_u32};
 use nvrm_logic::emit::{
     ClearSurfacesParams, ColorTargetDesc, StencilTargetDesc, ZsTargetDesc, emit_clear_surfaces,
-    emit_color_target as emit_color_target_hw, emit_ct_select, emit_surface_clip, emit_zcull_clear,
-    emit_zcull_disable, emit_zcull_setup, emit_zs_target as emit_zs_target_hw,
+    emit_color_target as emit_color_target_hw, emit_ct_select, emit_render_wfi, emit_surface_clip,
+    emit_zcull_clear, emit_zcull_disable, emit_zcull_setup, emit_zs_target as emit_zs_target_hw,
     pascal_a_clear_begin_dw, pascal_a_clear_end_dw,
 };
 use nvrm_logic::mthd::class;
@@ -1045,6 +1045,8 @@ fn emit_clear_state_and_surfaces(
 ) {
     let mut push = ctx.push_begin(dw);
     if ctx.dirty.intersects(Dirty::FB) {
+        // Drain prior SM/TEX reads of the newly bound render target before ROP clears overwrite it.
+        emit_render_wfi(&mut push);
         emit_color_target(ctx, &mut push);
         emit_zs_target(ctx, &mut push);
         emit_sample_layout(ctx, &mut push);
