@@ -1,0 +1,212 @@
+nvk, nak: wire nir_opt_varyings_bulk for linked graphics pipelines
+
+Lower varying I/O and run nir_opt_varyings_bulk across linked classic graphics
+stages in nvk_compile_shaders() to eliminate unused outputs, propagate
+constants and uniform loads across stages, and compact varying slots. Mark
+nir_io_dont_use_pos_for_non_fs_varyings so generic varyings stay outside the
+fixed-function position attribute slot.
+
+diff --git a/src/nouveau/compiler/nak.h b/src/nouveau/compiler/nak.h
+index f2858f722bf..332967b6888 100644
+--- a/src/nouveau/compiler/nak.h
++++ b/src/nouveau/compiler/nak.h
+@@ -34,6 +34,9 @@ uint32_t nak_max_warps_per_sm(uint32_t num_gprs, const struct nak_compiler *nak)
+ 
+ void nak_preprocess_nir(nir_shader *nir, const struct nak_compiler *nak);
+ 
++void nak_link_shaders(nir_shader **shaders, uint32_t shader_count,
++                      const struct nak_compiler *nak);
++
+ bool nak_nir_lower_image_addrs(nir_shader *nir, const struct nak_compiler *nak);
+ 
+ struct nak_sample_location {
+diff --git a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
+index f091e3d3702..53955f39c37 100644
+--- a/src/nouveau/compiler/nak/api.rs
++++ b/src/nouveau/compiler/nak/api.rs
+@@ -193,6 +193,7 @@ fn nir_options(dev: &nv_device_info) -> nir_shader_compiler_options {
+         max_unroll_iterations: 32,
+         max_samples: 8,
+         scalarize_ddx: true,
++        io_options: nir_io_dont_use_pos_for_non_fs_varyings,
+         ..Default::default()
+     }
+ }
+diff --git a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
+index 12f93a0c48e..2c8ea0c3286 100644
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -1176,6 +1176,50 @@ type_size_vec4(const struct glsl_type *type, bool bindless)
+    return glsl_count_vec4_slots(type, false, bindless);
+ }
+ 
++static void
++nak_optimize_nir_cb(nir_shader *nir, void *data)
++{
++   nak_optimize_nir(nir, (const struct nak_compiler *)data);
++}
++
++void
++nak_link_shaders(nir_shader **shaders, uint32_t shader_count,
++                 const struct nak_compiler *nak)
++{
++   UNUSED bool progress = false;
++
++   if (shader_count < 2)
++      return;
++
++   for (uint32_t i = 0; i < shader_count; i++) {
++      nir_shader *nir = shaders[i];
++      if (nir->info.stage == MESA_SHADER_TASK ||
++          nir->info.stage == MESA_SHADER_MESH ||
++          nir->info.stage == MESA_SHADER_COMPUTE ||
++          nir->xfb_info != NULL)
++         return;
++   }
++
++   for (uint32_t i = 0; i < shader_count; i++) {
++      nir_shader *nir = shaders[i];
++      nir_variable_mode varying_mask = nir_varying_var_mask(nir);
++      if (nir->info.stage == MESA_SHADER_FRAGMENT) {
++         OPT(nir, nir_lower_indirect_derefs_to_if_else_trees,
++             varying_mask, UINT32_MAX);
++         OPT(nir, nir_lower_io, varying_mask, type_size_vec4,
++             nir_lower_io_lower_64bit_to_32_new |
++             nir_lower_io_use_interpolated_input_intrinsics);
++      } else {
++         OPT(nir, nir_lower_io, varying_mask, type_size_vec4,
++             nir_lower_io_lower_64bit_to_32);
++      }
++      OPT(nir, nir_opt_constant_folding);
++   }
++
++   nir_opt_varyings_bulk(shaders, shader_count, true, UINT32_MAX, UINT32_MAX,
++                         nak_optimize_nir_cb, (void *)nak);
++}
++
+ static bool
+ atomic_supported(const nir_instr *instr, const void *data)
+ {
+diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
+index f531176575a..4e01df0fbd7 100644
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -1131,29 +1131,16 @@ nvk_shader_destroy(struct vk_device *vk_dev,
+ }
+ 
+ static VkResult
+-nvk_compile_shader(struct nvk_device *dev,
+-                   struct vk_shader_compile_info *info,
+-                   const struct vk_graphics_pipeline_state *state,
+-                   const VkAllocationCallbacks* pAllocator,
+-                   struct vk_shader **shader_out)
++nvk_compile_shader_lowered(struct nvk_device *dev,
++                           struct nvk_shader *shader,
++                           struct vk_shader_compile_info *info,
++                           const struct vk_graphics_pipeline_state *state,
++                           const VkAllocationCallbacks* pAllocator,
++                           struct vk_shader **shader_out)
+ {
+-   struct nvk_shader *shader;
+    VkResult result;
+-
+-   /* We consume the NIR, regardless of success or failure */
+    nir_shader *nir = info->nir;
+ 
+-   shader = vk_shader_zalloc(&dev->vk, &nvk_shader_ops, info->stage,
+-                             pAllocator, sizeof(*shader));
+-   if (shader == NULL) {
+-      ralloc_free(nir);
+-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+-   }
+-
+-   nvk_lower_nir(dev, nir, info->flags, info->robustness,
+-                 info->set_layout_count, info->set_layouts,
+-                 &shader->cbuf_map);
+-
+    struct nak_fs_key fs_key_tmp, *fs_key = NULL;
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+       nvk_populate_fs_key(&fs_key_tmp, state);
+@@ -1197,6 +1184,29 @@ nvk_compile_shader(struct nvk_device *dev,
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++nvk_compile_shader(struct nvk_device *dev,
++                   struct vk_shader_compile_info *info,
++                   const struct vk_graphics_pipeline_state *state,
++                   const VkAllocationCallbacks* pAllocator,
++                   struct vk_shader **shader_out)
++{
++   struct nvk_shader *shader =
++      vk_shader_zalloc(&dev->vk, &nvk_shader_ops, info->stage,
++                       pAllocator, sizeof(*shader));
++   if (shader == NULL) {
++      ralloc_free(info->nir);
++      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
++   nvk_lower_nir(dev, info->nir, info->flags, info->robustness,
++                 info->set_layout_count, info->set_layouts,
++                 &shader->cbuf_map);
++
++   return nvk_compile_shader_lowered(dev, shader, info, state,
++                                     pAllocator, shader_out);
++}
++
+ VkResult
+ nvk_compile_nir_shader(struct nvk_device *dev, nir_shader *nir,
+                        const VkAllocationCallbacks *alloc,
+@@ -1241,18 +1251,48 @@ nvk_compile_shaders(struct vk_device *vk_dev,
+                     struct vk_shader **shaders_out)
+ {
+    struct nvk_device *dev = container_of(vk_dev, struct nvk_device, vk);
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++
++   struct nvk_shader *nvk_shaders[MESA_SHADER_STAGES] = { 0 };
++   nir_shader *nir_shaders[MESA_SHADER_STAGES] = { 0 };
++   assert(shader_count <= MESA_SHADER_STAGES);
+ 
+    for (uint32_t i = 0; i < shader_count; i++) {
+-      VkResult result = nvk_compile_shader(dev, &infos[i], state,
+-                                           pAllocator, &shaders_out[i]);
++      nvk_shaders[i] = vk_shader_zalloc(&dev->vk, &nvk_shader_ops,
++                                        infos[i].stage, pAllocator,
++                                        sizeof(*nvk_shaders[i]));
++      if (nvk_shaders[i] == NULL) {
++         for (uint32_t j = 0; j < i; j++)
++            nvk_shader_destroy(&dev->vk, &nvk_shaders[j]->vk, pAllocator);
++         for (uint32_t j = 0; j < shader_count; j++)
++            ralloc_free(infos[j].nir);
++         memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
++         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++      }
++
++      nvk_lower_nir(dev, infos[i].nir, infos[i].flags, infos[i].robustness,
++                    infos[i].set_layout_count, infos[i].set_layouts,
++                    &nvk_shaders[i]->cbuf_map);
++      nir_shaders[i] = infos[i].nir;
++   }
++
++   if (shader_count > 1)
++      nak_link_shaders(nir_shaders, shader_count, pdev->nak);
++
++   for (uint32_t i = 0; i < shader_count; i++) {
++      VkResult result = nvk_compile_shader_lowered(dev, nvk_shaders[i],
++                                                   &infos[i], state,
++                                                   pAllocator, &shaders_out[i]);
+       if (result != VK_SUCCESS) {
+          /* Clean up all the shaders before this point */
+          for (uint32_t j = 0; j < i; j++)
+             nvk_shader_destroy(&dev->vk, shaders_out[j], pAllocator);
+ 
+-         /* Clean up all the NIR after this point */
+-         for (uint32_t j = i + 1; j < shader_count; j++)
++         /* Clean up uncompiled shader objects and NIR after this point */
++         for (uint32_t j = i + 1; j < shader_count; j++) {
++            nvk_shader_destroy(&dev->vk, &nvk_shaders[j]->vk, pAllocator);
+             ralloc_free(infos[j].nir);
++         }
+ 
+          /* Memset the output array */
+          memset(shaders_out, 0, shader_count * sizeof(*shaders_out));

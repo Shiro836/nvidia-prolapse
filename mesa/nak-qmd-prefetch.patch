@@ -1,0 +1,95 @@
+nak: enable QMD V05 constant-buffer 0 and program prefetch on Blackwell
+
+Set CONSTANT_BANK_PREFETCH_PRE_MAX_SIZE_SHIFTED8 = 0x20 and
+CONSTANT_BUFFER_PREFETCH(0) = PREFETCH_PRE on Blackwell QMD V05_00 dispatches,
+matching libnvidia-eglcore.so.615.78.08 WLE dispatch QMDs, and emit
+PROGRAM_PREFETCH_ADDR + PROGRAM_PREFETCH_SIZE (256 B blocks) when the program
+address is 256 B aligned (cleared on empty join QMDs).
+
+diff --git a/src/nouveau/compiler/nak/qmd.rs b/src/nouveau/compiler/nak/qmd.rs
+index 3553a75c780..92b46469e64 100644
+--- a/src/nouveau/compiler/nak/qmd.rs
++++ b/src/nouveau/compiler/nak/qmd.rs
+@@ -698,6 +698,15 @@ mod qmd_5_0 {
+             set_field!(bv, clcdc0, QMDV05_00, OCCUPANCY_MAX_WARP, 0xff_u32);
+             set_field!(bv, clcdc0, QMDV05_00, OCCUPANCY_THRESHOLD_REGISTER, 0x40_u32);
+             set_field!(bv, clcdc0, QMDV05_00, OCCUPANCY_MAX_REGISTER, 0xff_u32);
++            // Constant-bank pre-launch prefetch limit (8 KiB), matching
++            // libnvidia-eglcore.so.615.78.08 dispatch QMDs (clcdc0qmd.h).
++            set_field!(
++                bv,
++                clcdc0,
++                QMDV05_00,
++                CONSTANT_BANK_PREFETCH_PRE_MAX_SIZE_SHIFTED8,
++                0x20_u32
++            );
+             Self { qmd }
+         }
+ 
+@@ -730,6 +739,47 @@ mod qmd_5_0 {
+             let mut bv = QMDBitView::new(&mut self.qmd);
+             set_enum!(bv, clcdc0, QMDV05_00, CWD_MEMBAR_TYPE, L1_MEMBAR);
+         }
++
++        /// Constant-buffer 0 pre-launch prefetch and instruction prefetch
++        /// (256 B blocks) for dispatch QMDs when the program address is
++        /// 256 B aligned (clcdc0qmd.h).
++        pub fn set_prefetch(&mut self, addr: u64, num_instrs: u32, has_cbuf0: bool) {
++            let mut bv = QMDBitView::new(&mut self.qmd);
++            if has_cbuf0 {
++                set_array!(
++                    bv,
++                    clcdc0,
++                    QMDV05_00,
++                    CONSTANT_BUFFER_PREFETCH,
++                    0,
++                    clcdc0::QMDV05_00_CONSTANT_BUFFER_PREFETCH_PREFETCH_PRE
++                );
++            }
++            if (addr & 0xff) == 0 && num_instrs > 0 {
++                let blocks = num_instrs.saturating_mul(16).div_ceil(256).min(0x1ff);
++                let addr_shifted = addr >> 8;
++                set_field!(
++                    bv,
++                    clcdc0,
++                    QMDV05_00,
++                    PROGRAM_PREFETCH_ADDR_LOWER_SHIFTED,
++                    addr_shifted as u32
++                );
++                set_field!(
++                    bv,
++                    clcdc0,
++                    QMDV05_00,
++                    PROGRAM_PREFETCH_ADDR_UPPER_SHIFTED,
++                    (addr_shifted >> 32) as u32
++                );
++                set_field!(bv, clcdc0, QMDV05_00, PROGRAM_PREFETCH_SIZE, blocks);
++            }
++        }
++
++        pub fn clear_program_prefetch(&mut self) {
++            let mut bv = QMDBitView::new(&mut self.qmd);
++            set_field!(bv, clcdc0, QMDV05_00, PROGRAM_PREFETCH_SIZE, 0_u32);
++        }
+     }
+ }
+ use qmd_5_0::Qmd5_0;
+@@ -951,6 +1001,10 @@ pub extern "C" fn nak_fill_qmd(
+             assert!(qmd_size == size_of_val(&*qmd_out));
+             let mut qmd: Qmd5_0 = fill_qmd(dev, info, qmd_info);
+             qmd.set_cwd_membar_l1();
++            let has_cbuf0 = qmd_info.cbufs[..qmd_info.num_cbufs as usize]
++                .iter()
++                .any(|cb| cb.index == 0 && cb.size > 0);
++            qmd.set_prefetch(qmd_info.addr, info.num_instrs, has_cbuf0);
+             qmd_out.write(qmd);
+         } else if dev.cls_compute >= clcbc0::HOPPER_COMPUTE_A {
+             let qmd_out = qmd_out as *mut Qmd4_0;
+@@ -1129,6 +1183,7 @@ pub extern "C" fn nak_qmd_set_empty_grid(
+         let mut q = Qmd5_0::from_words(words);
+         q.set_global_size(0, 0, 0);
+         q.set_local_size(1, 1, 1);
++        q.clear_program_prefetch();
+         words.copy_from_slice(&q.qmd_words());
+     } else if dev.cls_compute >= clcbc0::HOPPER_COMPUTE_A {
+         let mut q = Qmd4_0::from_words(words);

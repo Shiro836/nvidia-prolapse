@@ -275,6 +275,19 @@ NVK_PATCHES = (
     # supporting cached sysmem, paired with submission-start and HOST_BIT L2
     # invalidation; command streams, events and queries stay GPU-uncached.
     "nvk-gpu-cached-gart.patch",
+    # Only upload push descriptor sets and dynamic buffer starts when dirty.
+    "nvk-push-descriptors-dirty.patch",
+    # Cross-stage varying optimization (nir_opt_varyings_bulk) for linked
+    # classic graphics pipelines.
+    "nvk-opt-varyings.patch",
+    # Ada/Blackwell ROP L2 cache-control 0x11 and SET_COMPRESSION_THRESHOLD 5
+    # on 3D channel init, matching libnvidia-eglcore.
+    "nvk-3d-rop-l2-compression-threshold.patch",
+    # Blackwell QMD V05 constant-buffer 0 and program prefetch.
+    "nak-qmd-prefetch.patch",
+    # RM compression eligibility for Blackwell separate_zs and generic-kind
+    # Turing..Ada depth images.
+    "nvk-rm-compress-separate-zs.patch",
 )
 
 NVK_PATCH_LIST = [HERE / name for name in NVK_PATCHES]
