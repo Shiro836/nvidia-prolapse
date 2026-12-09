@@ -169,6 +169,10 @@ pub const fn classify_write_type(ty: VkDescriptorType) -> Option<WritePayloadKin
 }
 
 /// Per-command-buffer shadowed compute state.
+///
+/// Retains freed inner `Vec` buffers in pools across overwrites and `reset()`
+/// so steady-state command recording performs zero heap allocations per bind
+/// or push-constant update.
 #[derive(Debug, Default)]
 pub struct CmdComputeState {
     bound: BoundCompute,
@@ -179,6 +183,11 @@ pub struct CmdComputeState {
     push_compute: bool,
     conditional: bool,
     lost: Option<&'static str>,
+    sets_pool: Vec<Vec<u64>>,
+    dyn_pool: Vec<Vec<u32>>,
+    db_idx_pool: Vec<Vec<u32>>,
+    db_off_pool: Vec<Vec<VkDeviceSize>>,
+    push_buf_pool: Vec<Vec<u8>>,
 }
 
 impl CmdComputeState {
@@ -193,15 +202,60 @@ impl CmdComputeState {
             push_compute: false,
             conditional: false,
             lost: None,
+            sets_pool: Vec::new(),
+            dyn_pool: Vec::new(),
+            db_idx_pool: Vec::new(),
+            db_off_pool: Vec::new(),
+            push_buf_pool: Vec::new(),
         }
     }
 
-    /// Clear all shadowed state on `vkBeginCommandBuffer`.
+    fn recycle_call(&mut self, call: ShadowedCall) {
+        match call.kind {
+            ShadowedCallKind::BindSets {
+                mut sets,
+                mut dynamic_offsets,
+            } => {
+                if sets.capacity() > 0 {
+                    sets.clear();
+                    self.sets_pool.push(sets);
+                }
+                if dynamic_offsets.capacity() > 0 {
+                    dynamic_offsets.clear();
+                    self.dyn_pool.push(dynamic_offsets);
+                }
+            }
+            ShadowedCallKind::DbOffsets {
+                mut indices,
+                mut offsets,
+            } => {
+                if indices.capacity() > 0 {
+                    indices.clear();
+                    self.db_idx_pool.push(indices);
+                }
+                if offsets.capacity() > 0 {
+                    offsets.clear();
+                    self.db_off_pool.push(offsets);
+                }
+            }
+            ShadowedCallKind::PushDesc { .. } | ShadowedCallKind::DbSamplers => {}
+        }
+    }
+
+    /// Clear all shadowed state on `vkBeginCommandBuffer`, retaining inner
+    /// buffer capacities for zero-allocation reuse in the next recording.
     pub fn reset(&mut self) {
         self.bound = BoundCompute::None;
         self.owner = [None; CS_MAX_SETS];
-        self.calls.clear();
-        self.pushes.clear();
+        while let Some(call) = self.calls.pop() {
+            self.recycle_call(call);
+        }
+        while let Some(mut push) = self.pushes.pop() {
+            if push.data.capacity() > 0 {
+                push.data.clear();
+                self.push_buf_pool.push(push.data);
+            }
+        }
         self.push_compute = false;
         self.conditional = false;
         self.lost = None;
@@ -273,13 +327,14 @@ impl CmdComputeState {
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        for slot in &mut self.owner[first_u..first_u + count_u] {
-            if let Some(old_id) = slot.replace(id)
+        for slot_idx in first_u..first_u + count_u {
+            if let Some(old_id) = self.owner[slot_idx].replace(id)
                 && let Some(pos) = self.calls.iter().position(|c| c.id == old_id)
             {
                 self.calls[pos].refs -= 1;
                 if self.calls[pos].refs == 0 {
-                    self.calls.remove(pos);
+                    let removed = self.calls.remove(pos);
+                    self.recycle_call(removed);
                 }
             }
         }
@@ -293,14 +348,17 @@ impl CmdComputeState {
         });
     }
 
-    /// Record `vkCmdBindDescriptorSets[2]` for the compute bind point.
-    pub fn record_bind_sets(
+    /// Record `vkCmdBindDescriptorSets[2]` for the compute bind point without
+    /// allocating when recycled scratch buffers are available.
+    pub fn record_bind_sets_from<I>(
         &mut self,
         layout: u64,
         first: u32,
-        sets: Vec<u64>,
-        dynamic_offsets: Vec<u32>,
-    ) {
+        sets_iter: I,
+        dynamic_offsets: &[u32],
+    ) where
+        I: ExactSizeIterator<Item = u64>,
+    {
         if layout == 0 {
             self.mark_lost(
                 "a descriptor-set binding with a dynamic pipeline layout \
@@ -308,19 +366,45 @@ impl CmdComputeState {
             );
             return;
         }
-        let Ok(count) = u32::try_from(sets.len()) else {
+        let Ok(count) = u32::try_from(sets_iter.len()) else {
             self.mark_lost("a descriptor set index beyond 32");
             return;
         };
+        let mut sets = self.sets_pool.pop().unwrap_or_default();
+        sets.clear();
+        sets.extend(sets_iter);
+        let mut dyn_vec = if dynamic_offsets.is_empty() {
+            Vec::new()
+        } else {
+            let mut v = self.dyn_pool.pop().unwrap_or_default();
+            v.clear();
+            v.extend_from_slice(dynamic_offsets);
+            v
+        };
+        if dyn_vec.is_empty() && dyn_vec.capacity() > 0 {
+            self.dyn_pool.push(dyn_vec);
+            dyn_vec = Vec::new();
+        }
         self.insert_call(
             layout,
             first,
             count,
             ShadowedCallKind::BindSets {
                 sets,
-                dynamic_offsets,
+                dynamic_offsets: dyn_vec,
             },
         );
+    }
+
+    /// Record `vkCmdBindDescriptorSets[2]` for the compute bind point.
+    pub fn record_bind_sets(
+        &mut self,
+        layout: u64,
+        first: u32,
+        sets: &[u64],
+        dynamic_offsets: &[u32],
+    ) {
+        self.record_bind_sets_from(layout, first, sets.iter().copied(), dynamic_offsets);
     }
 
     /// Record `vkCmdPushDescriptorSet[2]` for the compute bind point.
@@ -343,13 +427,14 @@ impl CmdComputeState {
         );
     }
 
-    /// Record `vkCmdSetDescriptorBufferOffsets[2]EXT` for the compute bind point.
-    pub fn record_db_offsets(
+    /// Record `vkCmdSetDescriptorBufferOffsets[2]EXT` for the compute bind point
+    /// from slices, reusing pooled capacity.
+    pub fn record_db_offsets_slice(
         &mut self,
         layout: u64,
         first: u32,
-        indices: Vec<u32>,
-        offsets: Vec<VkDeviceSize>,
+        indices: &[u32],
+        offsets: &[VkDeviceSize],
     ) {
         if layout == 0 {
             self.mark_lost("descriptor buffer offsets with a dynamic pipeline layout");
@@ -359,12 +444,32 @@ impl CmdComputeState {
             self.mark_lost("a descriptor set index beyond 32");
             return;
         };
+        let mut idx_vec = self.db_idx_pool.pop().unwrap_or_default();
+        idx_vec.clear();
+        idx_vec.extend_from_slice(indices);
+        let mut off_vec = self.db_off_pool.pop().unwrap_or_default();
+        off_vec.clear();
+        off_vec.extend_from_slice(offsets);
         self.insert_call(
             layout,
             first,
             count,
-            ShadowedCallKind::DbOffsets { indices, offsets },
+            ShadowedCallKind::DbOffsets {
+                indices: idx_vec,
+                offsets: off_vec,
+            },
         );
+    }
+
+    /// Record `vkCmdSetDescriptorBufferOffsets[2]EXT` for the compute bind point.
+    pub fn record_db_offsets(
+        &mut self,
+        layout: u64,
+        first: u32,
+        indices: &[u32],
+        offsets: &[VkDeviceSize],
+    ) {
+        self.record_db_offsets_slice(layout, first, indices, offsets);
     }
 
     /// Record `vkCmdBindDescriptorBufferEmbeddedSamplers[2]EXT` for the compute bind point.
@@ -408,11 +513,14 @@ impl CmdComputeState {
             self.mark_lost("more than 32 distinct push-constant updates");
             return;
         }
+        let mut buf = self.push_buf_pool.pop().unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(data);
         self.pushes.push(ShadowedPushConstant {
             layout,
             stages,
             offset,
-            data: data.to_vec(),
+            data: buf,
         });
     }
 }
@@ -426,11 +534,11 @@ mod tests {
     fn overwritten_descriptor_set_calls_are_pruned() {
         let mut s = CmdComputeState::new();
         s.bind_pipeline(0x10);
-        s.record_bind_sets(0x100, 0, vec![1, 2], vec![]);
-        s.record_bind_sets(0x100, 2, vec![3], vec![]);
+        s.record_bind_sets(0x100, 0, &[1, 2], &[]);
+        s.record_bind_sets(0x100, 2, &[3], &[]);
         assert_eq!(s.calls().len(), 2);
         // Overwrite sets 0 and 1 -> first call loses all refs and is dropped
-        s.record_bind_sets(0x200, 0, vec![10, 11], vec![]);
+        s.record_bind_sets(0x200, 0, &[10, 11], &[]);
         assert_eq!(s.calls().len(), 2);
         assert_eq!(s.calls()[0].first, 2);
         assert_eq!(s.calls()[1].first, 0);

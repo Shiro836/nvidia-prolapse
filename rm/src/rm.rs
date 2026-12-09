@@ -2190,6 +2190,50 @@ impl Mapping {
         unsafe { word.write_volatile(value) };
         Ok(())
     }
+    /// Write one 64-bit word (e.g. a GPFIFO entry) with a single live/bounds check.
+    pub(crate) fn write_u64(&mut self, offset: usize, value: u64) -> Result<()> {
+        self.live()?;
+        let address = self
+            .cpu_address()
+            .checked_add(offset)
+            .ok_or_else(|| self.out_of_bounds("mapped u64 write", offset, 8))?;
+        if !address.is_multiple_of(8) || offset.checked_add(8).is_none_or(|end| end > self.size) {
+            return Err(self.out_of_bounds("mapped u64 write", offset, 8));
+        }
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "address = self.cpu_address() + offset was verified 8-byte aligned above"
+        )]
+        // SAFETY: offset + 8 <= size (checked above) stays inside the live mapping.
+        let word = unsafe { self.pointer.as_ptr().cast::<u8>().add(offset) }.cast::<u64>();
+        // SAFETY: in bounds and 8-byte aligned (checked above). Volatile: the
+        // GPU host reads GPFIFO entries from this write-combined mapping.
+        unsafe { word.write_volatile(value) };
+        Ok(())
+    }
+    /// Bulk copy a slice of 32-bit words into a CPU-owned range of the mapping
+    /// with a single live/alignment/bounds check (RUST.md §3).
+    pub(crate) fn write_u32_slice(&mut self, offset: usize, words: &[u32]) -> Result<()> {
+        self.live()?;
+        let Some(bytes) = words.len().checked_mul(4) else {
+            return Err(self.out_of_bounds("mapped u32 bulk write", offset, usize::MAX));
+        };
+        if !offset.is_multiple_of(4) || offset.checked_add(bytes).is_none_or(|end| end > self.size)
+        {
+            return Err(self.out_of_bounds("mapped u32 bulk write", offset, bytes));
+        }
+        if words.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: offset + words.len() * 4 <= size (checked above), inside the
+        // live mapping, and offset is 4-byte aligned.
+        let target = unsafe { self.pointer.as_ptr().add(offset / 4) };
+        // SAFETY: both ranges are valid for `words.len()` u32s, 4-byte aligned,
+        // and cannot overlap (`words` is a Rust slice, `target` is device memory).
+        // Callers only write retired command slots before ringing the doorbell.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), target, words.len()) };
+        Ok(())
+    }
     /// Bulk copy into the mapping (bounds-checked, byte granular).
     pub(crate) fn write_bytes(&mut self, offset: usize, data: &[u8]) -> Result<()> {
         self.live()?;

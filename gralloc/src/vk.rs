@@ -8,9 +8,10 @@
 //! the parent's Vulkan handles (RUST.md §13).
 
 use std::{
+    collections::HashMap,
     ffi::{CStr, c_char, c_int, c_void},
     ptr,
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
 };
 
 use gralloc_logic::{
@@ -343,6 +344,20 @@ pub(crate) type FnWaitForFences =
     unsafe extern "C" fn(VkDevice, u32, *const VkFence, gralloc_sys::VkBool32, u64) -> VkResult;
 pub(crate) type FnResetFences = unsafe extern "C" fn(VkDevice, u32, *const VkFence) -> VkResult;
 
+#[derive(Clone, Copy)]
+struct CachedModExport {
+    exportable: bool,
+    dedicated_only: bool,
+    max_width: u32,
+    max_height: u32,
+}
+
+#[derive(Default)]
+struct ModifierCache {
+    format_mods: HashMap<VkFormat, ([ModifierCandidate; MAX_MODIFIERS], usize)>,
+    export_props: HashMap<(VkFormat, u32, u32, bool, u64), CachedModExport>,
+}
+
 /// Process-wide Vulkan device and resolved ICD entry points.
 pub(crate) struct VkContext {
     pub(crate) bound: ProcessBound,
@@ -354,6 +369,7 @@ pub(crate) struct VkContext {
     pub(crate) queue: VkQueue,
     pub(crate) mem_type_flags: [u32; 32],
     pub(crate) mem_type_count: usize,
+    modifier_cache: Mutex<ModifierCache>,
     pub(crate) get_pd_format_props2: FnGetPhysicalDeviceFormatProperties2,
     pub(crate) get_pd_image_format_props2: FnGetPhysicalDeviceImageFormatProperties2,
     pub(crate) create_image: FnCreateImage,
@@ -943,6 +959,7 @@ fn load_device_context(
         queue,
         mem_type_flags,
         mem_type_count,
+        modifier_cache: Mutex::new(ModifierCache::default()),
         get_pd_format_props2: setup.get_pd_format_props2,
         get_pd_image_format_props2: setup.get_pd_image_format_props2,
         create_image: dev_fn!(FnCreateImage, c"vkCreateImage"),
@@ -1053,11 +1070,18 @@ impl Drop for TransientMemory<'_> {
     }
 }
 
-/// Query up to [`MAX_MODIFIERS`] DRM format modifiers from the physical device into a stack buffer.
+/// Query up to [`MAX_MODIFIERS`] DRM format modifiers from the physical device,
+/// cached per `VkFormat` for the process lifetime (physical device format
+/// properties are immutable).
 fn query_format_modifiers(
     vk: &VkContext,
     format: VkFormat,
 ) -> ([ModifierCandidate; MAX_MODIFIERS], usize) {
+    if let Ok(cache) = vk.modifier_cache.lock()
+        && let Some(&cached) = cache.format_mods.get(&format)
+    {
+        return cached;
+    }
     let mut ml = VkDrmFormatModifierPropertiesList2EXT {
         sType: VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT,
         pNext: ptr::null_mut(),
@@ -1092,11 +1116,16 @@ fn query_format_modifiers(
             tiling_features: src.drmFormatModifierTilingFeatures,
         };
     }
-    (out, final_count)
+    let result = (out, final_count);
+    if let Ok(mut cache) = vk.modifier_cache.lock() {
+        cache.format_mods.insert(format, result);
+    }
+    result
 }
 
 /// Filter `sel.candidates` against `vkGetPhysicalDeviceImageFormatProperties2` for dma-buf
-/// exportability and extent limits.
+/// exportability and extent limits, caching the immutable physical-device query
+/// per `(format, usage, flags, has_srgb_list, modifier)`.
 fn filter_exportable_modifiers(
     vk: &VkContext,
     intent: &AllocIntent,
@@ -1105,60 +1134,80 @@ fn filter_exportable_modifiers(
 ) -> (ModifierList, bool) {
     let mut exportable = ModifierList::new();
     let mut dedicated_only = false;
+    let has_fmt_list = fmt_list.is_some();
     let fmt_list_ptr = fmt_list.map_or(ptr::null(), |f| ptr::from_ref(f).cast::<c_void>());
+    let vk_fmt = intent.format.vk_format();
 
     for &modifier in sel.candidates.as_slice() {
-        let ext_info = VkPhysicalDeviceExternalImageFormatInfo {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
-            pNext: fmt_list_ptr,
-            handleType: VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-        };
-        let mod_info = VkPhysicalDeviceImageDrmFormatModifierInfoEXT {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
-            pNext: (&raw const ext_info).cast::<c_void>(),
-            drmFormatModifier: modifier,
-            sharingMode: VK_SHARING_MODE_EXCLUSIVE,
-            queueFamilyIndexCount: 0,
-            pQueueFamilyIndices: ptr::null(),
-        };
-        let ifi = VkPhysicalDeviceImageFormatInfo2 {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
-            pNext: (&raw const mod_info).cast::<c_void>(),
-            format: intent.format.vk_format(),
-            type_: VK_IMAGE_TYPE_2D,
-            tiling: VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-            usage: sel.usage,
-            flags: sel.create_flags,
-        };
-        // SAFETY: `VkExternalImageFormatProperties` is plain C data; `sType` set below.
-        let mut ext_props: VkExternalImageFormatProperties = unsafe { std::mem::zeroed() };
-        ext_props.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
-        // SAFETY: `VkImageFormatProperties2` is plain C data; `sType` and `pNext` set below.
-        let mut ifp: VkImageFormatProperties2 = unsafe { std::mem::zeroed() };
-        ifp.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
-        ifp.pNext = (&raw mut ext_props).cast::<c_void>();
+        let key = (vk_fmt, sel.usage, sel.create_flags, has_fmt_list, modifier);
+        let cached = vk
+            .modifier_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.export_props.get(&key).copied());
+        let entry = if let Some(entry) = cached {
+            entry
+        } else {
+            let ext_info = VkPhysicalDeviceExternalImageFormatInfo {
+                sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+                pNext: fmt_list_ptr,
+                handleType: VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+            };
+            let mod_info = VkPhysicalDeviceImageDrmFormatModifierInfoEXT {
+                sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+                pNext: (&raw const ext_info).cast::<c_void>(),
+                drmFormatModifier: modifier,
+                sharingMode: VK_SHARING_MODE_EXCLUSIVE,
+                queueFamilyIndexCount: 0,
+                pQueueFamilyIndices: ptr::null(),
+            };
+            let ifi = VkPhysicalDeviceImageFormatInfo2 {
+                sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                pNext: (&raw const mod_info).cast::<c_void>(),
+                format: vk_fmt,
+                type_: VK_IMAGE_TYPE_2D,
+                tiling: VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                usage: sel.usage,
+                flags: sel.create_flags,
+            };
+            // SAFETY: `VkExternalImageFormatProperties` is plain C data; `sType` set below.
+            let mut ext_props: VkExternalImageFormatProperties = unsafe { std::mem::zeroed() };
+            ext_props.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+            // SAFETY: `VkImageFormatProperties2` is plain C data; `sType` and `pNext` set below.
+            let mut ifp: VkImageFormatProperties2 = unsafe { std::mem::zeroed() };
+            ifp.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+            ifp.pNext = (&raw mut ext_props).cast::<c_void>();
 
-        // SAFETY: `ifi` and `ifp` (with live `pNext` chains) are valid for the query.
-        let r = unsafe { (vk.get_pd_image_format_props2)(vk.pd, &raw const ifi, &raw mut ifp) };
-        let emf = ext_props.externalMemoryProperties.externalMemoryFeatures;
-        let mx = ifp.imageFormatProperties.maxExtent;
-        if r != VK_SUCCESS
-            || (emf & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0
-            || intent.width > mx.width
-            || intent.height > mx.height
-        {
+            // SAFETY: `ifi` and `ifp` (with live `pNext` chains) are valid for the query.
+            let r = unsafe { (vk.get_pd_image_format_props2)(vk.pd, &raw const ifi, &raw mut ifp) };
+            let emf = ext_props.externalMemoryProperties.externalMemoryFeatures;
+            let mx = ifp.imageFormatProperties.maxExtent;
+            let computed = CachedModExport {
+                exportable: r == VK_SUCCESS
+                    && (emf & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0,
+                dedicated_only: (emf & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0,
+                max_width: mx.width,
+                max_height: mx.height,
+            };
+            if let Ok(mut cache) = vk.modifier_cache.lock() {
+                cache.export_props.insert(key, computed);
+            }
+            computed
+        };
+
+        if !entry.exportable || intent.width > entry.max_width || intent.height > entry.max_height {
             log_trace!(
-                "alloc {}x{} {}: modifier 0x{modifier:016x} rejected by image query: {}, ext features 0x{emf:x}, max {}x{}",
+                "alloc {}x{} {}: modifier 0x{modifier:016x} rejected by image query (exportable={}, max {}x{})",
                 intent.width,
                 intent.height,
                 intent.format.name(),
-                vk_result_name(r),
-                mx.width,
-                mx.height
+                entry.exportable,
+                entry.max_width,
+                entry.max_height
             );
             continue;
         }
-        if (emf & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0 {
+        if entry.dedicated_only {
             dedicated_only = true;
         }
         exportable.push(modifier);

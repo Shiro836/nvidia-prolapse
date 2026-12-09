@@ -7,8 +7,8 @@
 //! its declaration at compile time. Threading and locking are the device's.
 use super::{
     Allocation, Bridge, Buffer, Info, Inner, NvRmContextId, NvRmMappingId, NvRmMemoryId,
-    NvRmSyncId, NvRmToken, ReclaimItem, SyncPoint, VaRelease, context_index, needs_slot, queue_ref,
-    sync_pointer, sync_ref,
+    NvRmSyncId, NvRmToken, ReclaimItem, SyncPoint, VaRelease, context_index, invoke_va_releases,
+    needs_slot, sync_pointer, sync_ref,
 };
 use crate::diag::diag;
 use crate::{
@@ -481,62 +481,68 @@ pub(crate) unsafe extern "C" fn nv_rm_alloc(
                     "unsupported memory placement/tiled allocation (tile mode, or a kind on compressible or pool-block memory)".into(),
                 ));
         }
-        let mut guard = b.lock()?;
-        let s = &mut guard.0;
-        // Retired frees first: their memory may be what this needs.
-        b.reclaim_locked(s, false);
-        // A size or alignment beyond the address space is a request no memory
-        // can satisfy (VK_ERROR_OUT_OF_DEVICE_MEMORY), not a broken contract.
-        let size = usize::try_from(size).map_err(|_overflow| crate::rm::MemoryError::Invalid {
-            operation: "allocate memory",
-            reason: "size exceeds the address space",
-        })?;
-        let alignment = usize::try_from(alignment.max(4096)).map_err(|_overflow| {
-            crate::rm::MemoryError::Invalid {
-                operation: "allocate memory",
-                reason: "alignment exceeds the address space",
-            }
-        })?;
-        let memory = match placement {
-            Placement::VramCompressible => s.device.allocate_compressible(size, alignment)?,
-            Placement::VramPoolBlock => {
-                if size != crate::rm::POOL_BLOCK_SIZE {
-                    return Err(Error::Contract(format!(
-                        "a pool block is {:#x} bytes, not {size:#x}",
-                        crate::rm::POOL_BLOCK_SIZE
-                    )));
+        let mut releases = Vec::new();
+        let a = {
+            let mut guard = b.lock()?;
+            let s = &mut guard.0;
+            // Retired frees first: their memory may be what this needs.
+            b.reclaim_locked(s, false, &mut releases);
+            // A size or alignment beyond the address space is a request no memory
+            // can satisfy (VK_ERROR_OUT_OF_DEVICE_MEMORY), not a broken contract.
+            let size =
+                usize::try_from(size).map_err(|_overflow| crate::rm::MemoryError::Invalid {
+                    operation: "allocate memory",
+                    reason: "size exceeds the address space",
+                })?;
+            let alignment = usize::try_from(alignment.max(4096)).map_err(|_overflow| {
+                crate::rm::MemoryError::Invalid {
+                    operation: "allocate memory",
+                    reason: "alignment exceeds the address space",
                 }
-                s.device.allocate_pool_block()?
-            }
-            Placement::Vram | Placement::Gart | Placement::GartGpuCached if kind != 0 => {
-                let (system, cache) = match placement {
-                    Placement::Vram => (false, SysmemCache::GpuUncached),
-                    Placement::Gart => (true, SysmemCache::GpuUncached),
-                    Placement::GartGpuCached => (true, SysmemCache::GpuCached),
-                    Placement::VramCompressible | Placement::VramPoolBlock => {
-                        unreachable!("checked above")
+            })?;
+            let memory = match placement {
+                Placement::VramCompressible => s.device.allocate_compressible(size, alignment)?,
+                Placement::VramPoolBlock => {
+                    if size != crate::rm::POOL_BLOCK_SIZE {
+                        return Err(Error::Contract(format!(
+                            "a pool block is {:#x} bytes, not {size:#x}",
+                            crate::rm::POOL_BLOCK_SIZE
+                        )));
                     }
-                };
-                s.device
-                    .allocate_block_linear(size, alignment, system, cache, kind)?
-            }
-            Placement::Vram => s.device.allocate_aligned(size, alignment, false, false)?,
-            Placement::Gart => s.device.allocate_aligned(size, alignment, false, true)?,
-            Placement::GartGpuCached => s.device.allocate_gart_cached(size, alignment)?,
+                    s.device.allocate_pool_block()?
+                }
+                Placement::Vram | Placement::Gart | Placement::GartGpuCached if kind != 0 => {
+                    let (system, cache) = match placement {
+                        Placement::Vram => (false, SysmemCache::GpuUncached),
+                        Placement::Gart => (true, SysmemCache::GpuUncached),
+                        Placement::GartGpuCached => (true, SysmemCache::GpuCached),
+                        Placement::VramCompressible | Placement::VramPoolBlock => {
+                            unreachable!("checked above")
+                        }
+                    };
+                    s.device
+                        .allocate_block_linear(size, alignment, system, cache, kind)?
+                }
+                Placement::Vram => s.device.allocate_aligned(size, alignment, false, false)?,
+                Placement::Gart => s.device.allocate_aligned(size, alignment, false, true)?,
+                Placement::GartGpuCached => s.device.allocate_gart_cached(size, alignment)?,
+            };
+            let id = next_id(s)?;
+            let a = Allocation {
+                id: NvRmMemoryId::new(id),
+                size: u64_from_usize(memory.size),
+                cpu_address: 0,
+            };
+            s.buffers.insert(
+                id,
+                Buffer {
+                    cpu: s.device.cpu_mapping_slot(),
+                    memory,
+                },
+            );
+            a
         };
-        let id = next_id(s)?;
-        let a = Allocation {
-            id: NvRmMemoryId::new(id),
-            size: u64_from_usize(memory.size),
-            cpu_address: 0,
-        };
-        s.buffers.insert(
-            id,
-            Buffer {
-                cpu: s.device.cpu_mapping_slot(),
-                memory,
-            },
-        );
+        invoke_va_releases(releases);
         // SAFETY: nv_rm.h: an output pointer is NULL or writable for the call; output() rejects NULL.
         unsafe { output(out, a) }
     })
@@ -572,19 +578,24 @@ pub(crate) unsafe extern "C" fn nv_rm_map(
         }
         let b = present(object)?;
         b.core.live()?;
-        let mut guard = b.lock()?;
-        let s = &mut guard.0;
-        b.reclaim_locked(s, false);
-        let buffer = s
-            .buffers
-            .get(&memory)
-            .ok_or_else(|| Error::Contract("map unknown RM memory".into()))?;
-        let result = buffer
-            .cpu
-            .acquire(|| buffer.memory.map(), Mapping::cpu_address);
-        if s.device.cpu_mapping_failed() {
-            b.lose_locked(s);
-        }
+        let mut releases = Vec::new();
+        let result = {
+            let mut guard = b.lock()?;
+            let s = &mut guard.0;
+            b.reclaim_locked(s, false, &mut releases);
+            let buffer = s
+                .buffers
+                .get(&memory)
+                .ok_or_else(|| Error::Contract("map unknown RM memory".into()))?;
+            let result = buffer
+                .cpu
+                .acquire(|| buffer.memory.map(), Mapping::cpu_address);
+            if s.device.cpu_mapping_failed() {
+                b.lose_locked(s);
+            }
+            result
+        };
+        invoke_va_releases(releases);
         let address = result?;
         // SAFETY: nv_rm.h: an output pointer is NULL or writable for the call; output() rejects NULL.
         unsafe { output(out, address) }
@@ -643,29 +654,34 @@ pub(crate) unsafe extern "C" fn nv_rm_free(p: *mut Bridge, memory: NvRmMemoryId)
             // thread must produce): the RM object is freed once the work
             // outstanding now has retired (reclaim.rs). Cleanup stays possible
             // after loss; lost queues keep the object until close.
-            let mut guard = b.lock()?;
-            let s = &mut guard.0;
-            let buffer = s
-                .buffers
-                .get(&memory)
-                .ok_or_else(|| Error::Contract("free unknown RM memory".into()))?;
-            if buffer.cpu.refs() != 0 {
-                return Err(Error::Contract(
-                    "free CPU-mapped RM memory; unmap it first".into(),
-                ));
-            }
-            // The CPU VMA is not GPU-visible: evict it now.
-            if let Err(error) = buffer.cpu.evict() {
-                // Do not remove the buffer or free its RM handle while cleanup
-                // is incomplete; explicit retry/teardown retains ownership.
-                b.lose_locked(s);
-                return Err(error);
-            }
-            let buffer = s
-                .buffers
-                .remove(&memory)
-                .expect("looked up above under the same lock");
-            b.reclaim_or_defer(s, [ReclaimItem::Memory(buffer)])
+            let mut releases = Vec::new();
+            let result = {
+                let mut guard = b.lock()?;
+                let s = &mut guard.0;
+                let buffer = s
+                    .buffers
+                    .get(&memory)
+                    .ok_or_else(|| Error::Contract("free unknown RM memory".into()))?;
+                if buffer.cpu.refs() != 0 {
+                    return Err(Error::Contract(
+                        "free CPU-mapped RM memory; unmap it first".into(),
+                    ));
+                }
+                // The CPU VMA is not GPU-visible: evict it now.
+                if let Err(error) = buffer.cpu.evict() {
+                    // Do not remove the buffer or free its RM handle while cleanup
+                    // is incomplete; explicit retry/teardown retains ownership.
+                    b.lose_locked(s);
+                    return Err(error);
+                }
+                let buffer = s
+                    .buffers
+                    .remove(&memory)
+                    .expect("looked up above under the same lock");
+                b.reclaim_or_defer(s, [ReclaimItem::Memory(buffer)], &mut releases)
+            };
+            invoke_va_releases(releases);
+            result
         })())
     })
 }
@@ -697,42 +713,47 @@ pub(crate) unsafe extern "C" fn nv_rm_bind(
         if address < 1 << 34 || address.checked_add(size).is_none_or(|n| n > 1 << 40) {
             return Err(Error::Contract("Mesa VA outside reserved range".into()));
         }
-        let mut guard = b.lock()?;
-        let s = &mut guard.0;
-        b.reclaim_locked(s, false);
-        let buffer = s
-            .buffers
-            .get(&memory)
-            .ok_or_else(|| Error::Contract("bind unknown RM memory".into()))?;
-        let map = s.space.map_range(
-            &buffer.memory,
-            offset,
-            ByteSize::new(size),
-            Some(GpuVa::new(address)),
-            kind,
-        )?;
-        if map.address() != GpuVa::new(address) {
-            return Err(Error::Contract(
-                "RM did not honor fixed mapping address".into(),
-            ));
-        }
-        let id = next_id(s)?;
-        s.maps.insert(id, map);
-        s.bind_info.insert(id, (address, size, memory, offset));
-        if let Some(cap) = s.capture.as_mut() {
-            // VA → allocation index for pushbuffer capture; a reused VA
-            // replaces every stale overlapping entry.
-            let stale: Vec<u64> = cap
-                .binds
-                .range(..address + size)
-                .filter(|&(&start, &(len, _, _))| start + len > address)
-                .map(|(&start, _)| start)
-                .collect();
-            for start in stale {
-                cap.binds.remove(&start);
+        let mut releases = Vec::new();
+        let id = {
+            let mut guard = b.lock()?;
+            let s = &mut guard.0;
+            b.reclaim_locked(s, false, &mut releases);
+            let buffer = s
+                .buffers
+                .get(&memory)
+                .ok_or_else(|| Error::Contract("bind unknown RM memory".into()))?;
+            let map = s.space.map_range(
+                &buffer.memory,
+                offset,
+                ByteSize::new(size),
+                Some(GpuVa::new(address)),
+                kind,
+            )?;
+            if map.address() != GpuVa::new(address) {
+                return Err(Error::Contract(
+                    "RM did not honor fixed mapping address".into(),
+                ));
             }
-            cap.binds.insert(address, (size, memory, offset));
-        }
+            let id = next_id(s)?;
+            s.maps.insert(id, map);
+            s.bind_info.insert(id, (address, size, memory, offset));
+            if let Some(cap) = s.capture.as_mut() {
+                // VA → allocation index for pushbuffer capture; a reused VA
+                // replaces every stale overlapping entry.
+                let stale: Vec<u64> = cap
+                    .binds
+                    .range(..address + size)
+                    .filter(|&(&start, &(len, _, _))| start + len > address)
+                    .map(|(&start, _)| start)
+                    .collect();
+                for start in stale {
+                    cap.binds.remove(&start);
+                }
+                cap.binds.insert(address, (size, memory, offset));
+            }
+            id
+        };
+        invoke_va_releases(releases);
         // SAFETY: nv_rm.h: an output pointer is NULL or writable for the call; output() rejects NULL.
         unsafe { output(out, NvRmMappingId::new(id)) }
     })
@@ -754,25 +775,31 @@ pub(crate) unsafe extern "C" fn nv_rm_unbind(p: *mut Bridge, mapping: NvRmMappin
     let object = unsafe { p.as_ref() };
     guarded_as(Entry::Bind, "nv_rm_unbind", object, move || {
         let b = present(object)?;
-        let mut guard = b.lock()?;
-        let s = &mut guard.0;
-        b.reclaim_locked(s, false);
-        let result = s
-            .maps
-            .get_mut(&mapping)
-            .ok_or_else(|| Error::Contract("unbind unknown GPU mapping".into()))?
-            .try_unmap();
-        if let Err(error) = result {
-            // Keep the mapping and typed-VA reservation owned. C must not
-            // recycle this address after a failed kernel unmap.
-            b.lose_locked(s);
-            return Err(Error::DeviceLost(format!(
-                "GPU unmap failed; reservation retained: {error}"
-            )));
-        }
-        s.maps.remove(&mapping);
-        s.bind_info.remove(&mapping);
-        Ok(())
+        let mut releases = Vec::new();
+        let unbind_res = {
+            let mut guard = b.lock()?;
+            let s = &mut guard.0;
+            b.reclaim_locked(s, false, &mut releases);
+            let result = s
+                .maps
+                .get_mut(&mapping)
+                .ok_or_else(|| Error::Contract("unbind unknown GPU mapping".into()))?
+                .try_unmap();
+            if let Err(error) = result {
+                // Keep the mapping and typed-VA reservation owned. C must not
+                // recycle this address after a failed kernel unmap.
+                b.lose_locked(s);
+                Err(Error::DeviceLost(format!(
+                    "GPU unmap failed; reservation retained: {error}"
+                )))
+            } else {
+                s.maps.remove(&mapping);
+                s.bind_info.remove(&mapping);
+                Ok(())
+            }
+        };
+        invoke_va_releases(releases);
+        unbind_res
     })
 }
 /// Release a VA reservation and its mappings without waiting for the GPU:
@@ -815,53 +842,60 @@ pub(crate) unsafe extern "C" fn nv_rm_va_free(
                 .checked_add(size)
                 .filter(|&end| size != 0 && address >= 1 << 34 && end <= 1 << 40)
                 .ok_or_else(|| Error::Contract("VA free outside reserved range".into()))?;
-            let mut guard = b.lock()?;
-            let s = &mut guard.0;
-            // Transactional: validate every id (known, inside this range, no
-            // duplicates) before taking any; on error C keeps the range.
-            for (i, id) in ids.iter().enumerate() {
-                let map = s
-                    .maps
-                    .get(&id.get())
-                    .ok_or_else(|| Error::Contract("VA free of unknown GPU mapping".into()))?;
-                if map.address().get() < address
-                    || map.address().get().saturating_add(map.length().get()) > end
-                    || ids[..i].contains(id)
-                {
-                    return Err(Error::Contract(
-                        "VA free mapping outside its range or repeated".into(),
-                    ));
+            let mut releases = Vec::new();
+            let result = {
+                let mut guard = b.lock()?;
+                let s = &mut guard.0;
+                // Transactional: validate every id (known, inside this range, no
+                // duplicates) before taking any; on error C keeps the range.
+                for (i, id) in ids.iter().enumerate() {
+                    let map = s
+                        .maps
+                        .get(&id.get())
+                        .ok_or_else(|| Error::Contract("VA free of unknown GPU mapping".into()))?;
+                    if map.address().get() < address
+                        || map.address().get().saturating_add(map.length().get()) > end
+                        || ids[..i].contains(id)
+                    {
+                        return Err(Error::Contract(
+                            "VA free mapping outside its range or repeated".into(),
+                        ));
+                    }
                 }
-            }
-            if ids.is_empty() {
-                // Nothing is mapped in the range: no GPU access can reach it.
-                b.reclaim_locked(s, false);
-                // SAFETY: nv_rm_va_free's contract: `release(data, ..)` is
-                // callable until nv_rm_close returns; nothing maps the range.
-                unsafe { release(data, address, size) };
-                return Ok(());
-            }
-            // Group: unmaps, then the range release (in order). The scratch
-            // vector keeps its capacity: no allocation per free.
-            let mut freeing = std::mem::take(&mut s.freeing);
-            for id in ids {
-                s.bind_info.remove(&id.get());
-            }
-            freeing.extend(ids.iter().map(|id| {
-                ReclaimItem::Mapping(
-                    s.maps
-                        .remove(&id.get())
-                        .expect("every id was validated above under the same lock"),
-                )
-            }));
-            freeing.push(ReclaimItem::Va {
-                address,
-                size,
-                release,
-                data,
-            });
-            let result = b.reclaim_or_defer(s, freeing.drain(..));
-            s.freeing = freeing;
+                if ids.is_empty() {
+                    // Nothing is mapped in the range: no GPU access can reach it.
+                    b.reclaim_locked(s, false, &mut releases);
+                    drop(guard);
+                    invoke_va_releases(releases);
+                    // SAFETY: nv_rm_va_free's contract: `release(data, ..)` is
+                    // callable until nv_rm_close returns; nothing maps the range.
+                    unsafe { release(data, address, size) };
+                    return Ok(());
+                }
+                // Group: unmaps, then the range release (in order). The scratch
+                // vector keeps its capacity: no allocation per free.
+                let mut freeing = std::mem::take(&mut s.freeing);
+                for id in ids {
+                    s.bind_info.remove(&id.get());
+                }
+                freeing.extend(ids.iter().map(|id| {
+                    ReclaimItem::Mapping(
+                        s.maps
+                            .remove(&id.get())
+                            .expect("every id was validated above under the same lock"),
+                    )
+                }));
+                freeing.push(ReclaimItem::Va {
+                    address,
+                    size,
+                    release,
+                    data,
+                });
+                let result = b.reclaim_or_defer(s, freeing.drain(..), &mut releases);
+                s.freeing = freeing;
+                result
+            };
+            invoke_va_releases(releases);
             result
         })())
     })
@@ -886,8 +920,7 @@ pub(crate) unsafe extern "C" fn nv_rm_context_create(
         }
         let b = present(object)?;
         b.core.live()?;
-        let mut guard = b.lock()?;
-        let id = b.create_context(&mut guard.0, engines, None)?;
+        let id = b.create_context_locked(engines, None)?;
         // SAFETY: nv_rm.h: an output pointer is NULL or writable for the call; output() rejects NULL.
         unsafe { output(out, NvRmContextId::new(id)) }
     })
@@ -922,8 +955,7 @@ pub(crate) unsafe extern "C" fn nv_rm_context_create_shared(
             }
             let b = present(object)?;
             b.core.live()?;
-            let mut guard = b.lock()?;
-            let id = b.create_context(&mut guard.0, engines, Some(share))?;
+            let id = b.create_context_locked(engines, Some(share))?;
             // SAFETY: nv_rm.h: an output pointer is NULL or writable for the call; output() rejects NULL.
             unsafe { output(out, NvRmContextId::new(id)) }
         },
@@ -947,7 +979,7 @@ pub(crate) unsafe extern "C" fn nv_rm_context_destroy(p: *mut Bridge, id: NvRmCo
     guarded("nv_rm_context_destroy", object, move || {
         report((|| {
             let b = present(object)?;
-            let token = queue_ref(&b.lock()?.0, id)?.last_token();
+            let token = b.queue_shared(id)?.last_token();
             // Drain the queue while the device is healthy (bounded, 5 s; stock
             // waits without bound, ELF 0xd68170). A drain that runs out latches
             // the loss; a latched loss fails it at once. The channel is then
@@ -965,20 +997,38 @@ pub(crate) unsafe extern "C" fn nv_rm_context_destroy(p: *mut Bridge, id: NvRmCo
             if !drained {
                 b.lose_locked(&mut b.lock()?.0);
             }
-            let mut guard = b.lock()?;
-            let s = &mut guard.0;
-            let queue = s
-                .queues
-                .get_mut(
-                    context_index(id)
-                        .ok_or_else(|| Error::Contract("destroy unknown context".into()))?,
-                )
-                .and_then(Option::take)
+            let idx = context_index(id)
                 .ok_or_else(|| Error::Contract("destroy unknown context".into()))?;
-            b.check_idle_before_free(id, &queue);
-            drop(queue);
-            // Groups that waited only on this queue can go now.
-            b.reclaim_locked(s, false);
+            let entry = {
+                let mut table = b.queues.write().map_err(|error| {
+                    Error::DeviceLost(format!(
+                        "queue table lock: {error} (a thread panicked while holding it)"
+                    ))
+                })?;
+                table
+                    .get_mut(idx)
+                    .and_then(Option::take)
+                    .ok_or_else(|| Error::Contract("destroy unknown context".into()))?
+            };
+            let mut releases = Vec::new();
+            {
+                let mut qguard = entry.lock()?;
+                let mut guard = b.lock()?;
+                let s = &mut guard.0;
+                if let Some(slot) = s.queue_shareds.get_mut(idx) {
+                    *slot = None;
+                }
+                let queue = qguard
+                    .0
+                    .queue
+                    .take()
+                    .ok_or_else(|| Error::Contract("destroy unknown context".into()))?;
+                b.check_idle_before_free(id, &queue);
+                drop(queue);
+                // Groups that waited only on this queue can go now.
+                b.reclaim_locked(s, false, &mut releases);
+            }
+            invoke_va_releases(releases);
             Ok(())
         })())
     })
@@ -1160,8 +1210,14 @@ pub(crate) unsafe extern "C" fn nv_rm_context_fence(
                 cap.mark(id, token, 1);
             }
             let fence = {
-                let guard = b.lock()?;
-                let queue = queue_ref(&guard.0, id)?;
+                let entry = b.queue_entry(id)?;
+                let qguard = entry.lock()?;
+                let queue = qguard
+                    .0
+                    .queue
+                    .as_ref()
+                    .ok_or_else(|| Error::Contract("unknown RM context".into()))?;
+                let _guard = b.lock()?;
                 // SAFETY: nv_rm.h: `drm_fd` is open for the whole call
                 // (non-negative checked above).
                 unsafe { queue.context_fence(drm_fd, token) }
@@ -1291,12 +1347,10 @@ pub(crate) unsafe extern "C" fn nv_rm_timestamp(p: *mut Bridge, out: *mut u64) -
     guarded("nv_rm_timestamp", object, move || {
         report((|| {
             let b = present(object)?;
-            let guard = b.lock()?;
-            let device = &guard.0.device;
             let mut time = 0u64;
-            device
-                .client
-                .control(device.subdevice, 0x20800403, &mut time)?;
+            b.core
+                .control_port
+                .control(b.core.subdevice, 0x20800403, &mut time)?;
             // SAFETY: nv_rm.h: an output pointer is NULL or writable for the call; output() rejects NULL.
             unsafe { output(out, time) }
         })())
@@ -1367,28 +1421,33 @@ pub(crate) unsafe extern "C" fn nv_rm_import(
         }
         let b = present(object)?;
         b.core.live()?;
-        let mut guard = b.lock()?;
-        let s = &mut guard.0;
-        b.reclaim_locked(s, false);
-        // SAFETY: nv_rm.h: `drm_fd` is open for the whole call
-        // (non-negative checked above); the borrow ends with it.
-        let drm = unsafe { BorrowedFd::borrow_raw(drm_fd) };
-        // SAFETY: as `drm_fd`, for the dma-buf.
-        let dma_buf = unsafe { BorrowedFd::borrow_raw(dma_fd) };
-        let memory = crate::external::import(&s.device, drm, dma_buf)?;
-        let id = next_id(s)?;
-        let result = Allocation {
-            id: NvRmMemoryId::new(id),
-            size: u64_from_usize(memory.size),
-            cpu_address: 0,
+        let mut releases = Vec::new();
+        let result = {
+            let mut guard = b.lock()?;
+            let s = &mut guard.0;
+            b.reclaim_locked(s, false, &mut releases);
+            // SAFETY: nv_rm.h: `drm_fd` is open for the whole call
+            // (non-negative checked above); the borrow ends with it.
+            let drm = unsafe { BorrowedFd::borrow_raw(drm_fd) };
+            // SAFETY: as `drm_fd`, for the dma-buf.
+            let dma_buf = unsafe { BorrowedFd::borrow_raw(dma_fd) };
+            let memory = crate::external::import(&s.device, drm, dma_buf)?;
+            let id = next_id(s)?;
+            let result = Allocation {
+                id: NvRmMemoryId::new(id),
+                size: u64_from_usize(memory.size),
+                cpu_address: 0,
+            };
+            s.buffers.insert(
+                id,
+                Buffer {
+                    cpu: s.device.cpu_mapping_slot(),
+                    memory,
+                },
+            );
+            result
         };
-        s.buffers.insert(
-            id,
-            Buffer {
-                cpu: s.device.cpu_mapping_slot(),
-                memory,
-            },
-        );
+        invoke_va_releases(releases);
         // SAFETY: nv_rm.h: an output pointer is NULL or writable for the call; output() rejects NULL.
         unsafe { output(out, result) }
     })
