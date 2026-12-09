@@ -1,0 +1,59 @@
+nvk: emit Ada/Blackwell ROP L2 cache-control 0x11 and SET_COMPRESSION_THRESHOLD 5
+
+Match the proprietary driver's 3D channel initializer
+(libnvidia-eglcore.so.615.78.08 ELF 0x56d74e..): write 0x11 to all five
+SET_L2_CACHE_CONTROL_FOR_ROP_* methods on ADA_A and BLACKWELL_A+, and write
+SET_COMPRESSION_THRESHOLD = SAMPLES__16 (5, cl9097.h 0x1220) on 3D init.
+
+diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
+index 1df387179fb..71f18ab8256 100644
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -342,16 +342,37 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
+       .system_memory_volatile = false,
+       .policy                 = POLICY_EVICT_NORMAL,
+    });
+-   P_IMMD(p, NV9097, SET_L2_CACHE_CONTROL_FOR_ROP_PREFETCH_READ_REQUESTS,
+-                     POLICY_EVICT_NORMAL);
+-   P_IMMD(p, NV9097, SET_L2_CACHE_CONTROL_FOR_ROP_NONINTERLOCKED_READ_REQUESTS,
+-                     POLICY_EVICT_NORMAL);
+-   P_IMMD(p, NV9097, SET_L2_CACHE_CONTROL_FOR_ROP_INTERLOCKED_READ_REQUESTS,
+-                     POLICY_EVICT_NORMAL);
+-   P_IMMD(p, NV9097, SET_L2_CACHE_CONTROL_FOR_ROP_NONINTERLOCKED_WRITE_REQUESTS,
+-                     POLICY_EVICT_NORMAL);
+-   P_IMMD(p, NV9097, SET_L2_CACHE_CONTROL_FOR_ROP_INTERLOCKED_WRITE_REQUESTS,
+-                     POLICY_EVICT_NORMAL);
++   /* On Ada and Blackwell (3D classes ADA_A and BLACKWELL_A+), the proprietary
++    * driver (libnvidia-eglcore.so.615.78.08, 3D init ELF 0x56d74e..) writes
++    * 0x11 (POLICY_EVICT_NORMAL plus undocumented bit 0) for all five ROP L2
++    * cache-control methods, and unconditionally writes
++    * SET_COMPRESSION_THRESHOLD = SAMPLES__16 (5, cl9097.h 0x1220).
++    */
++   if (pdev->info.cls_eng3d == ADA_A || pdev->info.cls_eng3d >= BLACKWELL_A) {
++      P_MTHD(p, NV9097, SET_L2_CACHE_CONTROL_FOR_ROP_PREFETCH_READ_REQUESTS);
++      P_INLINE_DATA(p, 0x11);
++      P_MTHD(p, NV9097, SET_L2_CACHE_CONTROL_FOR_ROP_NONINTERLOCKED_READ_REQUESTS);
++      P_INLINE_DATA(p, 0x11);
++      P_MTHD(p, NV9097, SET_L2_CACHE_CONTROL_FOR_ROP_INTERLOCKED_READ_REQUESTS);
++      P_INLINE_DATA(p, 0x11);
++      P_MTHD(p, NV9097, SET_L2_CACHE_CONTROL_FOR_ROP_NONINTERLOCKED_WRITE_REQUESTS);
++      P_INLINE_DATA(p, 0x11);
++      P_MTHD(p, NV9097, SET_L2_CACHE_CONTROL_FOR_ROP_INTERLOCKED_WRITE_REQUESTS);
++      P_INLINE_DATA(p, 0x11);
++   } else {
++      P_IMMD(p, NV9097, SET_L2_CACHE_CONTROL_FOR_ROP_PREFETCH_READ_REQUESTS,
++                        POLICY_EVICT_NORMAL);
++      P_IMMD(p, NV9097, SET_L2_CACHE_CONTROL_FOR_ROP_NONINTERLOCKED_READ_REQUESTS,
++                        POLICY_EVICT_NORMAL);
++      P_IMMD(p, NV9097, SET_L2_CACHE_CONTROL_FOR_ROP_INTERLOCKED_READ_REQUESTS,
++                        POLICY_EVICT_NORMAL);
++      P_IMMD(p, NV9097, SET_L2_CACHE_CONTROL_FOR_ROP_NONINTERLOCKED_WRITE_REQUESTS,
++                        POLICY_EVICT_NORMAL);
++      P_IMMD(p, NV9097, SET_L2_CACHE_CONTROL_FOR_ROP_INTERLOCKED_WRITE_REQUESTS,
++                        POLICY_EVICT_NORMAL);
++   }
++
++   P_IMMD(p, NV9097, SET_COMPRESSION_THRESHOLD, SAMPLES__16);
+ 
+    P_IMMD(p, NV9097, SET_BLEND_PER_FORMAT_ENABLE, SNORM8_UNORM16_SNORM16_TRUE);
+ 

@@ -1,0 +1,81 @@
+nvk: enable RM compression on Blackwell separate_zs and Turing..Ada D32_SFLOAT
+
+Allow RM compression for separate depth/stencil images (plane_count == 2 on
+Blackwell+) and Turing..Ada depth formats whose NIL compressed_pte_kind is
+NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE (0x08), verifying all planes and
+promoting each plane to 64 KiB aligned compressible kinds.
+
+diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
+index f8648e36bc5..e3da4fcd03d 100644
+--- a/src/nouveau/vulkan/nvk_image.c
++++ b/src/nouveau/vulkan/nvk_image.c
+@@ -960,11 +960,9 @@ nvk_image_init(struct nvk_device *dev,
+     * NVK already turns TRANSFER_DST into COLOR_ATTACHMENT above) in OPTIMAL
+     * tiling. Never for images that can be shared outside this device
+     * (external handle types, DRM modifiers), host-copied, sparse or video
+-    * images. Turing+ only (generic compressible kind); depth/stencil only on
+-    * Blackwell+, where NIL uses generic kinds for every format. The image VA
+-    * carries the compressible kind; whether the memory actually carries
+-    * compression is decided at bind by the KMD (uncompressed kind on memory
+-    * RM did not make compressible). */
++    * images. Turing+ only; actual promotion below checks that every plane
++    * selected generic compressible kind 0x08 (covering Blackwell separate_zs
++    * depth/stencil planes and Turing..Ada D32_SFLOAT). */
+    const bool rm_compress =
+        !image->can_compress && pdev->nvkmd->kmd_info.has_rm_compression &&
+        !(pdev->debug_flags & NVK_DEBUG_NO_COMPRESSION) &&
+@@ -977,10 +975,7 @@ nvk_image_init(struct nvk_device *dev,
+        !(image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                    VK_IMAGE_CREATE_ALIAS_BIT)) &&
+        !(usage & NIL_IMAGE_USAGE_VIDEO_BIT) &&
+-       image->plane_count == 1 && !image->separate_zs &&
+-       (pdev->info.cls_eng3d >= BLACKWELL_A ||
+-        !(image->vk.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT |
+-                               VK_IMAGE_ASPECT_STENCIL_BIT)));
++       (image->plane_count == 1 || image->separate_zs);
+ 
+    if (!image->can_compress && !rm_compress)
+       usage |= NIL_IMAGE_USAGE_UNCOMPRESSED_BIT;
+@@ -1225,16 +1220,33 @@ nvk_image_init(struct nvk_device *dev,
+    }
+ 
+    if (rm_compress) {
+-      /* Every nil image initialised with this usage takes its compressible
+-       * kind (nil computed compressed_pte_kind since UNCOMPRESSED_BIT is not
+-       * set) and the SET_*_COMPRESSION state follows is_compressed. */
+-      nvk_image_rm_use_compressed_kind(&image->planes[0].nil);
+-      if (image->stencil_copy_temp.nil.size_B > 0) {
+-         nvk_image_rm_use_compressed_kind(&image->stencil_copy_temp.nil);
+-         image->stencil_copy_temp.plane_align_B =
+-            image->stencil_copy_temp.nil.align_B;
++      /* RM maps generic compressible kind 0x08 only
++       * (tu102/dev_mmu.h NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE).
++       * Promote only when every plane selected that kind. */
++      const uint8_t kind_generic_compressible = 0x08;
++      bool all_generic_compressible = true;
++      for (uint8_t plane = 0; plane < image->plane_count; plane++) {
++         if (image->planes[plane].nil.compressed_pte_kind !=
++             kind_generic_compressible) {
++            all_generic_compressible = false;
++            break;
++         }
++      }
++      if (image->stencil_copy_temp.nil.size_B > 0 &&
++          image->stencil_copy_temp.nil.compressed_pte_kind !=
++          kind_generic_compressible)
++         all_generic_compressible = false;
++
++      if (all_generic_compressible) {
++         for (uint8_t plane = 0; plane < image->plane_count; plane++)
++            nvk_image_rm_use_compressed_kind(&image->planes[plane].nil);
++         if (image->stencil_copy_temp.nil.size_B > 0) {
++            nvk_image_rm_use_compressed_kind(&image->stencil_copy_temp.nil);
++            image->stencil_copy_temp.plane_align_B =
++               image->stencil_copy_temp.nil.align_B;
++         }
++         image->is_compressed = true;
+       }
+-      image->is_compressed = true;
+    }
+ 
+    uint64_t plane_offset_B = 0;

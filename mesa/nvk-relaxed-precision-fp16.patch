@@ -1,0 +1,955 @@
+nvk, nak: lower SPIR-V RelaxedPrecision to packed FP16 with island cost model and NVK_TURBO_FP16
+
+Enable spirv_to_nir mediump_16bit_alu and nir_lower_mediump_vars on SM75+
+(Turing..Blackwell) and add nir_opt_phi_precision in nak_optimize_nir().
+Keep f2fmp scalar during nak_optimize_nir() so nir_opt_algebraic cancels
+f2fmp(f2f32(x)) across chains, then run a late nir_opt_vectorize pass after
+nir_opt_algebraic_late converts remaining boundary f2fmp to f2f16 so SM86+
+emits packed F2FP.
+
+Add loop-depth-weighted nak_nir_opt_fp16_islands() before
+nir_opt_algebraic_late to keep packed f16vec2 (H*2) islands when ALU savings
+exceed f2fp/f2f/prmt conversion overhead and promote unprofitable scalar or
+conversion-bound mediump islands back to FP32 without touching explicit
+Float16 operations.
+
+Add opt-in NVK_TURBO_FP16=1 (hashed into compiler flags) for aggressive
+fragment shading FP16 promotion while preserving FP32 for gl_FragCoord, depth
+export, texture coordinates/LOD/bias, derivatives, SSBO/global/image stores,
+and float-to-int conversions.
+
+diff --git a/src/nouveau/compiler/nak.h b/src/nouveau/compiler/nak.h
+index 332967b..26227a9 100644
+--- a/src/nouveau/compiler/nak.h
++++ b/src/nouveau/compiler/nak.h
+@@ -37,6 +37,8 @@ void nak_preprocess_nir(nir_shader *nir, const struct nak_compiler *nak);
+ void nak_link_shaders(nir_shader **shaders, uint32_t shader_count,
+                       const struct nak_compiler *nak);
+ 
++bool nak_nir_promote_fs_fp16(nir_shader *nir);
++
+ bool nak_nir_lower_image_addrs(nir_shader *nir, const struct nak_compiler *nak);
+ 
+ struct nak_sample_location {
+diff --git a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
+index c07d556..834e95d 100644
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -5,6 +5,7 @@
+ 
+ #include "nak_private.h"
+ #include "nir_builder.h"
++#include "util/half_float.h"
+ #include "nir_control_flow.h"
+ #include "nir_xfb_info.h"
+ 
+@@ -211,6 +212,7 @@ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
+                               &peephole_select_options);
+       LOOP_OPT(nir, nir_opt_intrinsics);
+       LOOP_OPT(nir, nir_opt_idiv_const, 32);
++      LOOP_OPT(nir, nir_opt_phi_precision);
+       LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_algebraic);
+       LOOP_OPT(nir, nir_lower_constant_convert_alu_types);
+       LOOP_OPT(nir, nir_opt_constant_folding);
+@@ -1220,6 +1222,828 @@ nak_link_shaders(nir_shader **shaders, uint32_t shader_count,
+                          nak_optimize_nir_cb, (void *)nak);
+ }
+ 
++static bool
++alu_op_eligible_for_turbo_fp16(nir_op op)
++{
++   switch (op) {
++   case nir_op_fadd:
++   case nir_op_fsub:
++   case nir_op_fmul:
++   case nir_op_ffma:
++   case nir_op_fmin:
++   case nir_op_fmax:
++   case nir_op_fsat:
++   case nir_op_fabs:
++   case nir_op_fneg:
++   case nir_op_fsign:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static void
++mark_fp32_required_recursive(nir_def *def, struct set *fp32_required, unsigned depth)
++{
++   if (def == NULL || depth > 8 || _mesa_set_search(fp32_required, def) != NULL)
++      return;
++   _mesa_set_add(fp32_required, def);
++
++   nir_instr *instr = nir_def_instr(def);
++   if (instr->type == nir_instr_type_alu) {
++      nir_alu_instr *alu = nir_instr_as_alu(instr);
++      unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
++      for (unsigned i = 0; i < num_srcs; i++)
++         mark_fp32_required_recursive(alu->src[i].src.ssa, fp32_required, depth + 1);
++   }
++}
++
++/* Opt-in aggressive FP16 promotion for fragment shaders (NVK_TURBO_FP16=1).
++ * Promotes non-exact FP32 fragment shading ALU chains to FP16 while preserving
++ * FP32 for gl_FragCoord/position, depth export, texture coordinates/LOD/bias,
++ * derivatives, SSBO/global/image stores, and float-to-int conversions.
++ */
++bool
++nak_nir_promote_fs_fp16(nir_shader *nir)
++{
++   if (nir->info.stage != MESA_SHADER_FRAGMENT)
++      return false;
++
++   struct set *fp32_required = _mesa_pointer_set_create(NULL);
++   bool progress = false;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            switch (instr->type) {
++            case nir_instr_type_tex: {
++               nir_tex_instr *tex = nir_instr_as_tex(instr);
++               for (unsigned i = 0; i < tex->num_srcs; i++) {
++                  switch (tex->src[i].src_type) {
++                  case nir_tex_src_coord:
++                  case nir_tex_src_projector:
++                  case nir_tex_src_comparator:
++                  case nir_tex_src_offset:
++                  case nir_tex_src_bias:
++                  case nir_tex_src_lod:
++                  case nir_tex_src_min_lod:
++                  case nir_tex_src_ddx:
++                  case nir_tex_src_ddy:
++                     mark_fp32_required_recursive(tex->src[i].src.ssa,
++                                                  fp32_required, 0);
++                     break;
++                  default:
++                     break;
++                  }
++               }
++               break;
++            }
++            case nir_instr_type_intrinsic: {
++               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               switch (intr->intrinsic) {
++               case nir_intrinsic_load_frag_coord:
++               case nir_intrinsic_load_sample_pos:
++               case nir_intrinsic_load_barycentric_pixel:
++               case nir_intrinsic_load_barycentric_centroid:
++               case nir_intrinsic_load_barycentric_sample:
++               case nir_intrinsic_load_barycentric_at_offset:
++               case nir_intrinsic_load_barycentric_at_sample:
++                  _mesa_set_add(fp32_required, &intr->def);
++                  break;
++               case nir_intrinsic_store_deref: {
++                  nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
++                  nir_variable *var = deref ? nir_deref_instr_get_variable(deref) : NULL;
++                  if (var == NULL ||
++                      (var->data.mode != nir_var_shader_out &&
++                       var->data.mode != nir_var_function_temp) ||
++                      (var->data.mode == nir_var_shader_out &&
++                       (var->data.location == FRAG_RESULT_DEPTH ||
++                        var->data.location == FRAG_RESULT_STENCIL))) {
++                     mark_fp32_required_recursive(intr->src[1].ssa,
++                                                  fp32_required, 0);
++                  }
++                  break;
++               }
++               case nir_intrinsic_ddx:
++               case nir_intrinsic_ddy:
++               case nir_intrinsic_ddx_fine:
++               case nir_intrinsic_ddy_fine:
++               case nir_intrinsic_ddx_coarse:
++               case nir_intrinsic_ddy_coarse:
++                  mark_fp32_required_recursive(intr->src[0].ssa,
++                                               fp32_required, 0);
++                  break;
++               case nir_intrinsic_store_ssbo:
++               case nir_intrinsic_store_global:
++               case nir_intrinsic_store_shared:
++               case nir_intrinsic_image_store:
++               case nir_intrinsic_image_deref_store:
++               case nir_intrinsic_bindless_image_store:
++                  for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs; i++)
++                     mark_fp32_required_recursive(intr->src[i].ssa,
++                                                  fp32_required, 0);
++                  break;
++               default:
++                  break;
++               }
++               break;
++            }
++            case nir_instr_type_alu: {
++               nir_alu_instr *alu = nir_instr_as_alu(instr);
++               bool keep_fp32 = alu->fp_math_ctrl & nir_fp_exact;
++               switch (alu->op) {
++               case nir_op_f2i32:
++               case nir_op_f2u32:
++               case nir_op_f2i64:
++               case nir_op_f2u64:
++               case nir_op_f2f64:
++               case nir_op_pack_half_2x16:
++               case nir_op_pack_unorm_2x16:
++               case nir_op_pack_snorm_2x16:
++               case nir_op_pack_unorm_4x8:
++               case nir_op_pack_snorm_4x8:
++                  keep_fp32 = true;
++                  break;
++               default:
++                  break;
++               }
++               if (keep_fp32) {
++                  unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
++                  for (unsigned i = 0; i < num_srcs; i++)
++                     mark_fp32_required_recursive(alu->src[i].src.ssa,
++                                                  fp32_required, 0);
++               }
++               break;
++            }
++            default:
++               break;
++            }
++         }
++      }
++
++      nir_builder b = nir_builder_create(impl);
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (instr->type == nir_instr_type_intrinsic) {
++               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               if (intr->intrinsic == nir_intrinsic_load_deref &&
++                   intr->def.bit_size == 32 &&
++                   _mesa_set_search(fp32_required, &intr->def) == NULL) {
++                  nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
++                  nir_variable *var = deref ? nir_deref_instr_get_variable(deref) : NULL;
++                  if (var && var->data.mode == nir_var_shader_in &&
++                      glsl_get_base_type(glsl_without_array(var->type)) == GLSL_TYPE_FLOAT) {
++                     b.cursor = nir_after_instr(instr);
++                     nir_def *lo = nir_f2fmp(&b, &intr->def);
++                     nir_def *hi = nir_f2f32(&b, lo);
++                     nir_def_rewrite_uses_after(&intr->def, hi);
++                     progress = true;
++                  }
++               }
++               continue;
++            }
++            if (instr->type != nir_instr_type_alu)
++               continue;
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            if (alu->def.bit_size != 32 ||
++                !alu_op_eligible_for_turbo_fp16(alu->op) ||
++                (alu->fp_math_ctrl & nir_fp_exact) ||
++                _mesa_set_search(fp32_required, &alu->def) != NULL)
++               continue;
++
++            unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
++            bool srcs_ok = true;
++            for (unsigned i = 0; i < num_srcs; i++) {
++               if (alu->src[i].src.ssa->bit_size != 32) {
++                  srcs_ok = false;
++                  break;
++               }
++            }
++            if (!srcs_ok)
++               continue;
++
++            b.cursor = nir_before_instr(instr);
++            b.fp_math_ctrl = alu->fp_math_ctrl;
++            unsigned comps = alu->def.num_components;
++            nir_def *s[4] = { NULL };
++            for (unsigned i = 0; i < num_srcs; i++) {
++               nir_def *v = nir_mov_alu(&b, alu->src[i], comps);
++               s[i] = nir_f2fmp(&b, v);
++            }
++            nir_def *res16 = nir_build_alu(&b, alu->op, s[0], s[1], s[2], s[3]);
++            nir_def *res32 = nir_f2f32(&b, res16);
++            nir_def_rewrite_uses(&alu->def, res32);
++            nir_instr_remove(instr);
++            progress = true;
++         }
++      }
++
++      if (progress)
++         nir_progress(true, impl, nir_metadata_control_flow);
++      else
++         nir_no_progress(impl);
++   }
++
++   _mesa_set_destroy(fp32_required, NULL);
++   return progress;
++}
++
++
++static bool
++fp16_op_is_packed_h2(nir_op op)
++{
++   switch (op) {
++   case nir_op_fadd:
++   case nir_op_fsub:
++   case nir_op_fmul:
++   case nir_op_fmul_rtz:
++   case nir_op_ffma:
++   case nir_op_ffmaz:
++   case nir_op_fmin:
++   case nir_op_fmax:
++   case nir_op_fsat:
++   case nir_op_fabs:
++   case nir_op_fneg:
++   case nir_op_fsign:
++   case nir_op_feq:
++   case nir_op_fequ:
++   case nir_op_fge:
++   case nir_op_fgeu:
++   case nir_op_flt:
++   case nir_op_fltu:
++   case nir_op_fneo:
++   case nir_op_fneu:
++   case nir_op_ford:
++   case nir_op_funord:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++fp16_op_is_scalar_only(nir_op op)
++{
++   switch (op) {
++   case nir_op_fceil:
++   case nir_op_ffloor:
++   case nir_op_fround_even:
++   case nir_op_ftrunc:
++   case nir_op_fcos:
++   case nir_op_fcos_normalized_2_pi:
++   case nir_op_fexp2:
++   case nir_op_flog2:
++   case nir_op_frcp:
++   case nir_op_frsq:
++   case nir_op_fsin:
++   case nir_op_fsin_normalized_2_pi:
++   case nir_op_fsqrt:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++fp16_op_is_promotable(nir_op op)
++{
++   return fp16_op_is_packed_h2(op) || fp16_op_is_scalar_only(op) ||
++          op == nir_op_mov || op == nir_op_vec2 ||
++          op == nir_op_vec3 || op == nir_op_vec4 ||
++          op == nir_op_bcsel;
++}
++
++static uint32_t
++uf_find(uint32_t *parent, uint32_t x)
++{
++   while (parent[x] != x) {
++      parent[x] = parent[parent[x]];
++      x = parent[x];
++   }
++   return x;
++}
++
++static void
++uf_union(uint32_t *parent, uint32_t a, uint32_t b)
++{
++   a = uf_find(parent, a);
++   b = uf_find(parent, b);
++   if (a != b)
++      parent[b] = a;
++}
++
++/* Promote unprofitable mediump (f2fmp) FP16 islands back to FP32.
++ *
++ * On SM75+, FP16 ALU beats FP32 only when operations pack into f16vec2 (H*2)
++ * enough times to pay for the entry/exit conversion and packing overhead
++ * (f2fp/f2f and prmt). Explicit Float16 operations (f2f16, 16-bit memory/IO,
++ * phis, exact ALU) pin their connected component and are never promoted.
++ */
++static int32_t
++block_loop_weight(nir_block *block)
++{
++   unsigned depth = 0;
++   for (nir_cf_node *cf = block->cf_node.parent; cf != NULL; cf = cf->parent) {
++      if (cf->type == nir_cf_node_loop)
++         depth++;
++   }
++   return depth == 0 ? 1 : (depth == 1 ? 8 : 32);
++}
++
++static bool
++nak_nir_opt_fp16_islands(nir_shader *nir, const struct nak_compiler *nak)
++{
++   bool progress = false;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_index_ssa_defs(impl);
++      uint32_t n = impl->ssa_alloc;
++      if (n == 0) {
++         nir_no_progress(impl);
++         continue;
++      }
++
++      bool has_f2fmp = false;
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_alu &&
++                nir_instr_as_alu(instr)->op == nir_op_f2fmp) {
++               has_f2fmp = true;
++               break;
++            }
++         }
++         if (has_f2fmp)
++            break;
++      }
++      if (!has_f2fmp) {
++         nir_no_progress(impl);
++         continue;
++      }
++
++      uint32_t *parent = ralloc_array(NULL, uint32_t, n);
++      bool *pinned = rzalloc_array(parent, bool, n);
++      bool *is_f16_node = rzalloc_array(parent, bool, n);
++      int32_t *saved = rzalloc_array(parent, int32_t, n);
++      int32_t *cost = rzalloc_array(parent, int32_t, n);
++      bool *has_f2fmp_comp = rzalloc_array(parent, bool, n);
++
++      for (uint32_t i = 0; i < n; i++)
++         parent[i] = i;
++
++      /* Pass 1: classify 16-bit definitions and union promotable float edges. */
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_load_const)
++               continue;
++
++            if (instr->type == nir_instr_type_phi) {
++               nir_phi_instr *phi = nir_instr_as_phi(instr);
++               if (phi->def.bit_size == 16) {
++                  is_f16_node[phi->def.index] = true;
++                  nir_foreach_phi_src(ps, phi) {
++                     nir_def *s = ps->src.ssa;
++                     if (s->bit_size != 16)
++                        pinned[phi->def.index] = true;
++                     else if (nir_def_instr(s)->type != nir_instr_type_load_const)
++                        uf_union(parent, phi->def.index, s->index);
++                  }
++               }
++               continue;
++            }
++
++            if (instr->type != nir_instr_type_alu) {
++               nir_def *def = nir_instr_def(instr);
++               if (def && def->bit_size == 16)
++                  pinned[def->index] = true;
++               continue;
++            }
++
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            if ((alu->op == nir_op_unpack_32_2x16 || alu->op == nir_op_u2u16) && alu->def.bit_size == 16) {
++               /* Keep unpack_32_2x16 as a boundary input; promote via f2f32 if
++                * all uses belong to a promoted mediump float component. */
++               is_f16_node[alu->def.index] = true;
++               continue;
++            }
++
++            if (alu->op == nir_op_f2fmp || alu->op == nir_op_i2fmp ||
++                alu->op == nir_op_u2fmp || alu->op == nir_op_b2f16) {
++               if (alu->def.bit_size == 16 &&
++                   !(alu->fp_math_ctrl & nir_fp_exact) &&
++                   (alu->op == nir_op_b2f16 || alu->src[0].src.ssa->bit_size == 32)) {
++                  is_f16_node[alu->def.index] = true;
++               } else if (alu->def.bit_size == 16) {
++                  pinned[alu->def.index] = true;
++               }
++               continue;
++            }
++
++            if (alu->op == nir_op_f2f32 || alu->op == nir_op_f2f64 ||
++                alu->op == nir_op_f2i32 || alu->op == nir_op_f2u32)
++               continue;
++
++            bool is_cmp = nir_alu_instr_is_comparison(alu);
++            unsigned bit_size = is_cmp ? alu->src[0].src.ssa->bit_size
++                                       : alu->def.bit_size;
++            if (bit_size != 16) {
++               if (alu->def.bit_size == 16)
++                  pinned[alu->def.index] = true;
++               continue;
++            }
++
++            if (!fp16_op_is_promotable(alu->op) ||
++                (alu->fp_math_ctrl & nir_fp_exact)) {
++               if (!is_cmp)
++                  pinned[alu->def.index] = true;
++               continue;
++            }
++
++            unsigned first_float_src = (alu->op == nir_op_bcsel) ? 1 : 0;
++            unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
++
++            if (!is_cmp) {
++               is_f16_node[alu->def.index] = true;
++               for (unsigned i = first_float_src; i < num_srcs; i++) {
++                  nir_def *s = alu->src[i].src.ssa;
++                  if (s->bit_size != 16) {
++                     pinned[alu->def.index] = true;
++                  } else if (nir_def_instr(s)->type != nir_instr_type_load_const) {
++                     uf_union(parent, alu->def.index, s->index);
++                  }
++               }
++            } else {
++               uint32_t anchor = UINT32_MAX;
++               for (unsigned i = 0; i < num_srcs; i++) {
++                  nir_def *s = alu->src[i].src.ssa;
++                  if (s->bit_size != 16)
++                     continue;
++                  if (nir_def_instr(s)->type == nir_instr_type_load_const)
++                     continue;
++                  if (anchor == UINT32_MAX)
++                     anchor = s->index;
++                  else
++                     uf_union(parent, anchor, s->index);
++               }
++            }
++         }
++      }
++
++      /* Pass 2: pin components touched by non-promotable uses, and sum costs. */
++      nir_foreach_block(block, impl) {
++         const int32_t w = block_loop_weight(block);
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_load_const)
++               continue;
++
++            if (instr->type != nir_instr_type_alu) {
++               /* Pin any 16-bit SSA source used by non-ALU instructions. */
++               switch (instr->type) {
++               case nir_instr_type_intrinsic: {
++                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                  unsigned ns = nir_intrinsic_infos[intr->intrinsic].num_srcs;
++                  for (unsigned i = 0; i < ns; i++) {
++                     nir_def *s = intr->src[i].ssa;
++                     if (s->bit_size == 16)
++                        pinned[uf_find(parent, s->index)] = true;
++                  }
++                  break;
++               }
++               case nir_instr_type_tex: {
++                  nir_tex_instr *tex = nir_instr_as_tex(instr);
++                  for (unsigned i = 0; i < tex->num_srcs; i++) {
++                     nir_def *s = tex->src[i].src.ssa;
++                     if (s->bit_size == 16)
++                        pinned[uf_find(parent, s->index)] = true;
++                  }
++                  break;
++               }
++               case nir_instr_type_phi:
++                  break;
++               case nir_instr_type_deref: {
++                  nir_deref_instr *d = nir_instr_as_deref(instr);
++                  if (d->deref_type == nir_deref_type_array &&
++                      d->arr.index.ssa->bit_size == 16)
++                     pinned[uf_find(parent, d->arr.index.ssa->index)] = true;
++                  break;
++               }
++               default:
++                  break;
++               }
++               continue;
++            }
++
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            if ((alu->op == nir_op_unpack_32_2x16 || alu->op == nir_op_u2u16) && alu->def.bit_size == 16) {
++               uint32_t r = uf_find(parent, alu->def.index);
++               saved[r] += w * (int32_t)alu->def.num_components;
++               continue;
++            }
++
++            if (alu->op == nir_op_f2fmp || alu->op == nir_op_i2fmp ||
++                alu->op == nir_op_u2fmp || alu->op == nir_op_b2f16) {
++               if (alu->def.bit_size == 16) {
++                  uint32_t r = uf_find(parent, alu->def.index);
++                  if (alu->op != nir_op_b2f16)
++                     has_f2fmp_comp[r] = true;
++                  if (alu->op == nir_op_f2fmp) {
++                     int32_t sw = block_loop_weight(
++                        nir_def_instr(alu->src[0].src.ssa)->block);
++                     if (sw > w)
++                        sw = w;
++                     if (alu->def.num_components == 2 && nak->sm >= 86)
++                        cost[r] += sw;
++                     else
++                        cost[r] += sw * 2 * (int32_t)alu->def.num_components;
++                  }
++               }
++               continue;
++            }
++
++            if (alu->op == nir_op_f2f32 || alu->op == nir_op_f2f64 ||
++                alu->op == nir_op_f2i32 || alu->op == nir_op_f2u32) {
++               nir_def *s = alu->src[0].src.ssa;
++               if (s->bit_size == 16 &&
++                   nir_def_instr(s)->type != nir_instr_type_load_const) {
++                  uint32_t r = uf_find(parent, s->index);
++                  if (alu->op == nir_op_f2f32)
++                     cost[r] += w * 2 * (int32_t)alu->def.num_components;
++               }
++               continue;
++            }
++
++            bool is_cmp = nir_alu_instr_is_comparison(alu);
++            unsigned bit_size = is_cmp ? alu->src[0].src.ssa->bit_size
++                                       : alu->def.bit_size;
++            unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
++
++            if (bit_size != 16 || !fp16_op_is_promotable(alu->op) ||
++                (alu->fp_math_ctrl & nir_fp_exact)) {
++               for (unsigned i = 0; i < num_srcs; i++) {
++                  nir_def *s = alu->src[i].src.ssa;
++                  if (s->bit_size == 16 &&
++                      nir_def_instr(s)->type != nir_instr_type_load_const)
++                     pinned[uf_find(parent, s->index)] = true;
++               }
++               continue;
++            }
++
++            /* Find component root for cost accounting. */
++            uint32_t r = UINT32_MAX;
++            if (!is_cmp) {
++               r = uf_find(parent, alu->def.index);
++            } else {
++               for (unsigned i = 0; i < num_srcs; i++) {
++                  nir_def *s = alu->src[i].src.ssa;
++                  if (s->bit_size == 16 &&
++                      nir_def_instr(s)->type != nir_instr_type_load_const) {
++                     r = uf_find(parent, s->index);
++                     break;
++                  }
++               }
++            }
++            if (r == UINT32_MAX)
++               continue;
++
++            if (fp16_op_is_packed_h2(alu->op) && alu->def.num_components == 2) {
++               saved[r] += w;
++            } else if (fp16_op_is_scalar_only(alu->op)) {
++               cost[r] += w * (int32_t)alu->def.num_components;
++            } else if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
++                       alu->op == nir_op_vec4) {
++               bool mixed = false;
++               for (unsigned i = 1; i < num_srcs; i++) {
++                  if (alu->src[i].src.ssa != alu->src[0].src.ssa) {
++                     mixed = true;
++                     break;
++                  }
++               }
++               if (mixed)
++                  cost[r] += w;
++            }
++         }
++      }
++
++      /* Propagate pinned flags to roots. */
++      for (uint32_t i = 0; i < n; i++) {
++         if (pinned[i])
++            pinned[uf_find(parent, i)] = true;
++      }
++
++      /* Decide which components to promote to FP32. */
++      bool *promote = rzalloc_array(parent, bool, n);
++      bool any_promote = false;
++      for (uint32_t i = 0; i < n; i++) {
++         if (!is_f16_node[i])
++            continue;
++         uint32_t r = uf_find(parent, i);
++         if (!pinned[r] && has_f2fmp_comp[r] && saved[r] <= cost[r]) {
++            promote[r] = true;
++            any_promote = true;
++         }
++      }
++
++      if (!any_promote) {
++         ralloc_free(parent);
++         nir_no_progress(impl);
++         continue;
++      }
++
++      /* Pass 3a: create 32-bit replacement phis before rewriting bodies. */
++      nir_def **map32 = rzalloc_array(parent, nir_def *, n);
++      nir_builder b = nir_builder_create(impl);
++
++      nir_foreach_block(block, impl) {
++         nir_foreach_phi_safe(phi, block) {
++            if (phi->def.bit_size != 16)
++               continue;
++            uint32_t r = uf_find(parent, phi->def.index);
++            if (!promote[r])
++               continue;
++            nir_phi_instr *nphi = nir_phi_instr_create(nir);
++            nir_def_init(&nphi->instr, &nphi->def, phi->def.num_components, 32);
++            map32[phi->def.index] = &nphi->def;
++            progress = true;
++         }
++      }
++
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (instr->type != nir_instr_type_alu)
++               continue;
++
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++
++            if ((alu->op == nir_op_unpack_32_2x16 || alu->op == nir_op_u2u16) && alu->def.bit_size == 16 &&
++                alu->def.index < n) {
++               uint32_t r = uf_find(parent, alu->def.index);
++               if (!promote[r])
++                  continue;
++               b.cursor = nir_after_instr(instr);
++               map32[alu->def.index] = nir_f2f32(&b, &alu->def);
++               progress = true;
++               continue;
++            }
++
++            if ((alu->op == nir_op_f2fmp || alu->op == nir_op_i2fmp ||
++                 alu->op == nir_op_u2fmp || alu->op == nir_op_b2f16) &&
++                alu->def.bit_size == 16 && alu->def.index < n) {
++               uint32_t r = uf_find(parent, alu->def.index);
++               if (!promote[r])
++                  continue;
++               b.cursor = nir_before_instr(instr);
++               nir_def *src0 = nir_mov_alu(&b, alu->src[0], alu->def.num_components);
++               if (alu->op == nir_op_f2fmp)
++                  map32[alu->def.index] = src0;
++               else if (alu->op == nir_op_i2fmp)
++                  map32[alu->def.index] = nir_i2f32(&b, src0);
++               else if (alu->op == nir_op_u2fmp)
++                  map32[alu->def.index] = nir_u2f32(&b, src0);
++               else
++                  map32[alu->def.index] = nir_b2f32(&b, src0);
++               progress = true;
++               continue;
++            }
++
++            if (alu->op == nir_op_f2f32) {
++               nir_def *s = alu->src[0].src.ssa;
++               if (s->bit_size == 16 && s->index < n && map32[s->index] != NULL) {
++                  b.cursor = nir_before_instr(instr);
++                  nir_alu_src src_copy = alu->src[0];
++                  src_copy.src = nir_src_for_ssa(map32[s->index]);
++                  nir_def *rep =
++                     nir_mov_alu(&b, src_copy, alu->def.num_components);
++                  nir_def_rewrite_uses(&alu->def, rep);
++                  nir_instr_remove(instr);
++                  progress = true;
++               }
++               continue;
++            }
++
++            if (alu->op == nir_op_f2f64 || alu->op == nir_op_f2i32 ||
++                alu->op == nir_op_f2u32) {
++               nir_def *s = alu->src[0].src.ssa;
++               if (s->bit_size == 16 && s->index < n && map32[s->index] != NULL) {
++                  nir_src_rewrite(&alu->src[0].src, map32[s->index]);
++                  progress = true;
++               }
++               continue;
++            }
++
++            bool is_cmp = nir_alu_instr_is_comparison(alu);
++            unsigned bit_size = is_cmp ? alu->src[0].src.ssa->bit_size
++                                       : alu->def.bit_size;
++            if (bit_size != 16 || !fp16_op_is_promotable(alu->op))
++               continue;
++
++            uint32_t r = UINT32_MAX;
++            if (!is_cmp) {
++               r = uf_find(parent, alu->def.index);
++            } else {
++               unsigned ns = nir_op_infos[alu->op].num_inputs;
++               for (unsigned i = 0; i < ns; i++) {
++                  nir_def *s = alu->src[i].src.ssa;
++                  if (s->bit_size == 16 &&
++                      nir_def_instr(s)->type != nir_instr_type_load_const) {
++                     r = uf_find(parent, s->index);
++                     break;
++                  }
++               }
++            }
++            if (r == UINT32_MAX || !promote[r])
++               continue;
++
++            b.cursor = nir_before_instr(instr);
++            nir_alu_instr *nalu = nir_alu_instr_create(nir, alu->op);
++            nir_def_init(&nalu->instr, &nalu->def, alu->def.num_components,
++                         is_cmp ? 1 : 32);
++            nalu->fp_math_ctrl = alu->fp_math_ctrl;
++
++            unsigned first_float_src = (alu->op == nir_op_bcsel) ? 1 : 0;
++            unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
++            for (unsigned i = 0; i < num_srcs; i++) {
++               nir_def *s = alu->src[i].src.ssa;
++               nir_def *ns = s;
++               if (i >= first_float_src) {
++                  if (nir_def_instr(s)->type == nir_instr_type_load_const) {
++                     nir_load_const_instr *lc =
++                        nir_instr_as_load_const(nir_def_instr(s));
++                     nir_const_value vals[NIR_MAX_VEC_COMPONENTS];
++                     for (unsigned c = 0; c < lc->def.num_components; c++)
++                        vals[c].f32 = _mesa_half_to_float(lc->value[c].u16);
++                     ns = nir_build_imm(&b, lc->def.num_components, 32, vals);
++                  } else {
++                     assert(map32[s->index] != NULL);
++                     ns = map32[s->index];
++                  }
++               }
++               nalu->src[i].src = nir_src_for_ssa(ns);
++               memcpy(nalu->src[i].swizzle, alu->src[i].swizzle,
++                      sizeof(alu->src[i].swizzle));
++            }
++            nir_builder_instr_insert(&b, &nalu->instr);
++
++            if (is_cmp) {
++               nir_def_rewrite_uses(&alu->def, &nalu->def);
++               nir_instr_remove(instr);
++            } else {
++               map32[alu->def.index] = &nalu->def;
++            }
++            progress = true;
++         }
++      }
++
++      /* Pass 3c: wire 32-bit phi sources now that all definitions are mapped. */
++      nir_foreach_block(block, impl) {
++         nir_foreach_phi_safe(phi, block) {
++            if (phi->def.bit_size != 16 || phi->def.index >= n || map32[phi->def.index] == NULL)
++               continue;
++            nir_phi_instr *nphi = nir_instr_as_phi(nir_def_instr(map32[phi->def.index]));
++            nir_foreach_phi_src(ps, phi) {
++               nir_def *s = ps->src.ssa;
++               nir_def *ns;
++               if (nir_def_instr(s)->type == nir_instr_type_load_const) {
++                  nir_load_const_instr *lc =
++                     nir_instr_as_load_const(nir_def_instr(s));
++                  nir_const_value vals[NIR_MAX_VEC_COMPONENTS];
++                  for (unsigned c = 0; c < lc->def.num_components; c++)
++                     vals[c].f32 = _mesa_half_to_float(lc->value[c].u16);
++                  b.cursor = nir_after_block_before_jump(ps->pred);
++                  ns = nir_build_imm(&b, lc->def.num_components, 32, vals);
++               } else {
++                  assert(map32[s->index] != NULL);
++                  ns = map32[s->index];
++               }
++               nir_phi_instr_add_src(nphi, ps->pred, ns);
++            }
++            b.cursor = nir_before_instr(&phi->instr);
++            nir_builder_instr_insert(&b, &nphi->instr);
++         }
++      }
++
++      /* Remove dead promoted 16-bit instructions and phis. */
++      nir_foreach_block_reverse(block, impl) {
++         nir_foreach_instr_reverse_safe(instr, block) {
++            if (instr->type == nir_instr_type_alu) {
++               nir_alu_instr *alu = nir_instr_as_alu(instr);
++               if (alu->op != nir_op_unpack_32_2x16 && alu->op != nir_op_u2u16 &&
++                   alu->def.bit_size == 16 && alu->def.index < n &&
++                   map32[alu->def.index] != NULL)
++                  nir_instr_remove(instr);
++            } else if (instr->type == nir_instr_type_phi) {
++               nir_phi_instr *phi = nir_instr_as_phi(instr);
++               if (phi->def.bit_size == 16 && phi->def.index < n && map32[phi->def.index] != NULL)
++                  nir_instr_remove(instr);
++            }
++         }
++      }
++
++      ralloc_free(parent);
++      nir_progress(true, impl, nir_metadata_control_flow);
++   }
++
++   return progress;
++}
++
+ static bool
+ atomic_supported(const nir_instr *instr, const void *data)
+ {
+@@ -1856,6 +2680,9 @@ nak_postprocess_nir(nir_shader *nir,
+    OPT(nir, nir_opt_fp_math_ctrl);
+    nak_optimize_nir(nir, nak);
+ 
++   if (nak->sm >= 75 && OPT(nir, nak_nir_opt_fp16_islands, nak))
++      nak_optimize_nir(nir, nak);
++
+    do {
+       progress = false;
+       OPT(nir, nir_opt_algebraic_late);
+@@ -1877,6 +2704,12 @@ nak_postprocess_nir(nir_shader *nir,
+       }
+    } while (progress);
+ 
++   if (nak->sm >= 86) {
++      OPT(nir, nir_opt_vectorize, vectorize_filter_cb, (void *)nak);
++      OPT(nir, nir_opt_copy_prop);
++      OPT(nir, nir_opt_dce);
++   }
++
+    /* Hoist convergent loop-invariant values out of loops that sit in
+     * uniform control flow.  They land in uniform registers, so this costs no
+     * GPRs, and every iteration stops re-loading or re-computing them.
+diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
+index 4e01df0..fa9357c 100644
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -67,6 +67,15 @@ shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
+    *size = comp_size * length, *align = comp_size;
+ }
+ 
++static bool
++nvk_turbo_fp16(void)
++{
++   static int cached = -1;
++   if (unlikely(cached < 0))
++      cached = debug_get_bool_option("NVK_TURBO_FP16", false) ? 1 : 0;
++   return cached != 0;
++}
++
+ uint64_t
+ nvk_physical_device_compiler_flags(const struct nvk_physical_device *pdev)
+ {
+@@ -81,6 +90,8 @@ nvk_physical_device_compiler_flags(const struct nvk_physical_device *pdev)
+       | (use_edb_buffer_views ? 1 << 13 : 0)
+       | (instance->drirc.misc.ssbo_align_4b ? 1 << 14 : 0)
+       | (instance->drirc.misc.force_nan_preserve_min_max ? 1 << 15 : 0)
++      | (nvk_turbo_fp16() ? 1 << 16 : 0)
++      | (pdev->info.sm >= 75 ? 1 << 17 : 0)
+       | (nak_flags << 48);
+ }
+ 
+@@ -146,6 +157,7 @@ nvk_get_spirv_options(struct vk_physical_device *vk_pdev,
+    const struct nvk_instance *instance = nvk_physical_device_instance(pdev);
+ 
+    return (struct spirv_to_nir_options) {
++      .mediump_16bit_alu = pdev->info.sm >= 75,
+       .ssbo_addr_format = nvk_ssbo_addr_format(pdev, rs),
+       .phys_ssbo_addr_format = nir_address_format_64bit_global,
+       .ubo_addr_format = nvk_ubo_addr_format(pdev, rs),
+@@ -167,6 +179,12 @@ nvk_preprocess_nir(struct vk_physical_device *vk_pdev,
+    const struct nvk_physical_device *pdev =
+       container_of(vk_pdev, struct nvk_physical_device, vk);
+ 
++   if (pdev->info.sm >= 75) {
++      NIR_PASS(_, nir, nir_lower_mediump_vars, nir_var_function_temp);
++      if (nvk_turbo_fp16() && nir->info.stage == MESA_SHADER_FRAGMENT)
++         NIR_PASS(_, nir, nak_nir_promote_fs_fp16);
++   }
++
+    nak_preprocess_nir(nir, pdev->nak);
+ 
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
