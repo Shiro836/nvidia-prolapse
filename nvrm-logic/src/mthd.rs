@@ -22,6 +22,8 @@ pub mod class {
     pub const TURING_A: u16 = 0xC597;
     /// `class::AMPERE_B` hardware constant.
     pub const AMPERE_B: u16 = 0xC797;
+    /// `class::ADA_A` hardware constant.
+    pub const ADA_A: u16 = 0xC997;
     /// `class::HOPPER_A` hardware constant.
     pub const HOPPER_A: u16 = 0xCB97;
     /// `class::BLACKWELL_A` hardware constant.

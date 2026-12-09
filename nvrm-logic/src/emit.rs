@@ -132,7 +132,7 @@ fn emit_3d_init_core_state(p: &mut impl PushSink, info: &ChannelInitInfo) {
     p.immd(SUBC_3D, g3d::CHECK_SPH_VERSION, (3 << 16) | 3);
     p.immd(SUBC_3D, g3d::CHECK_AAM_VERSION, (2 << 16) | 2);
 
-    let rop_l2 = if info.cls_eng3d >= class::TURING_A {
+    let rop_l2 = if info.cls_eng3d == class::ADA_A || info.cls_eng3d >= class::BLACKWELL_A {
         g3d::L2_ROP_EVICT_NORMAL_VOLATILE
     } else {
         g3d::L2_POLICY_EVICT_NORMAL
@@ -2478,5 +2478,41 @@ mod tests {
             compute::SET_SELECT_MAXWELL_TEXTURE_HEADERS,
             1
         )));
+    }
+
+    #[test]
+    fn init_3d_rop_l2_policy_gated_to_ada_and_blackwell() {
+        let mk = |cls_eng3d| ChannelInitInfo {
+            cls_eng3d,
+            cls_compute: class::TURING_COMPUTE_A,
+            cls_copy: class::PASCAL_DMA_COPY_B,
+            max_warps_per_mp: 32,
+            mp_per_tpc: 2,
+            shader_base: 0x1_0000_0000,
+            zero_page_va: 0x2_0000_0000,
+        };
+        let expect_0x10 = hdr_immd(
+            SUBC_3D,
+            g3d::SET_L2_CACHE_CTRL_ROP_PREFETCH_READ,
+            g3d::L2_POLICY_EVICT_NORMAL,
+        );
+        let expect_0x11 = hdr_immd(
+            SUBC_3D,
+            g3d::SET_L2_CACHE_CTRL_ROP_PREFETCH_READ,
+            g3d::L2_ROP_EVICT_NORMAL_VOLATILE,
+        );
+
+        for cls in [class::TURING_A, class::AMPERE_B] {
+            let mut p = VecPush::new();
+            emit_3d_init(&mut p, &mk(cls), [&[0]; 6]);
+            assert!(p.as_slice().contains(&expect_0x10));
+            assert!(!p.as_slice().contains(&expect_0x11));
+        }
+        for cls in [class::ADA_A, class::BLACKWELL_A, class::BLACKWELL_B] {
+            let mut p = VecPush::new();
+            emit_3d_init(&mut p, &mk(cls), [&[0]; 6]);
+            assert!(p.as_slice().contains(&expect_0x11));
+            assert!(!p.as_slice().contains(&expect_0x10));
+        }
     }
 }
