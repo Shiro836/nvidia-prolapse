@@ -16,6 +16,7 @@ use nvrm_logic::emit::{
     emit_drv_cb_load, emit_dsa_blend, emit_index_buffer, emit_invalidates, emit_rasterizer,
     emit_render_wfi, emit_sample_layout as emit_sample_layout_hw, emit_shader, emit_slm_3d,
     emit_unused_shaders_off, emit_vertex_attr, emit_vertex_stream, emit_viewport,
+    emit_zcull_disable,
 };
 use nvrm_logic::mthd::class;
 use nvrm_logic::push::PUSH_MAX_COUNT;
@@ -40,7 +41,7 @@ use nvrm_sys::{
     util_queue_add_job, util_queue_drop_job, util_queue_fence,
 };
 
-use crate::bo::{bo_alloc, bo_free, shader_arena_grow_locked, shader_heap_write};
+use crate::bo::{bo_alloc, bo_free, shader_arena_grow_locked, shader_heap_upload_pair};
 use crate::compute::emit_ssbo_desc;
 use crate::context::{
     NvrmContext, PushGuard, emit_color_target, emit_zs_target, fb_shadow_begin, keep,
@@ -124,17 +125,21 @@ fn shader_upload(screen: &NvrmScreen, shader: &mut NvrmShader, bin: Arc<ShaderBi
         (addr, arena.base)
     };
 
+    let mut hdr_bytes = Vec::new();
     if layout.hdr_size > 0 {
         let hdr_words = usize_from_u32(layout.hdr_size / 4);
-        let mut hdr_bytes = Vec::with_capacity(usize_from_u32(layout.hdr_size));
+        hdr_bytes.reserve_exact(usize_from_u32(layout.hdr_size));
         for &w in &bin.info.hdr[..hdr_words] {
             hdr_bytes.extend_from_slice(&w.to_ne_bytes());
         }
-        shader_heap_write(screen, heap_addr + u64::from(layout.hdr_offset), &hdr_bytes);
     }
-    if !bin.code.is_empty() {
-        shader_heap_write(screen, heap_addr + u64::from(layout.code_offset), &bin.code);
-    }
+    shader_heap_upload_pair(
+        screen,
+        heap_addr + u64::from(layout.hdr_offset),
+        &hdr_bytes,
+        heap_addr + u64::from(layout.code_offset),
+        &bin.code,
+    );
 
     let guard = screen.shader_arena.lock();
     screen.shader_gen.fetch_add(1, Ordering::Release);
@@ -791,6 +796,8 @@ pub(crate) fn emit_sample_layout(ctx: &NvrmContext, push: &mut PushGuard) {
 
 fn emit_framebuffer(ctx: &mut NvrmContext, push: &mut PushGuard) {
     emit_render_wfi(push);
+    emit_zcull_disable(push);
+    ctx.zcull_active = false;
     emit_color_target(ctx, push);
     emit_zs_target(ctx, push);
     emit_sample_layout(ctx, push);
@@ -1617,8 +1624,12 @@ extern "C" fn draw_vbo_cb(
         let (reserve_dw, indirect_stride, indirect_cmd_b) =
             compute_draw_budget(cls_eng3d, info, indirect, num_draws, sh.tex_slots);
         fb_shadow_begin(ctx);
+        if ctx.shadow_mask != 0 {
+            ctx.shadow_written = true;
+        }
         let mut push = ctx.push_begin(reserve_dw);
         emit_draw_dirty_state(ctx, &mut push, &sh);
+        ctx.gfx_dirty_for_compute = true;
 
         let Some(begin_op) = prim_op(info.mode) else {
             fatal(format_args!("primitive {} is not implemented", info.mode));

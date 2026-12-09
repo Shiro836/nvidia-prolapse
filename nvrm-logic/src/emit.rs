@@ -15,6 +15,7 @@ use crate::state::{
     MAX_RTS, TEX_POOL_SLOTS, blend_factor, blend_op, cab5_gob_kind, drv_cb_diff_runs, polygon_mode,
     standard_sample_positions_words, stencil_op,
 };
+use crate::zcull::{ZcullRegion, ZcullZFormat};
 
 /// Hardware topology and class parameters required by channel initialization.
 #[derive(Debug, Clone, Copy)]
@@ -131,30 +132,32 @@ fn emit_3d_init_core_state(p: &mut impl PushSink, info: &ChannelInitInfo) {
     p.immd(SUBC_3D, g3d::CHECK_SPH_VERSION, (3 << 16) | 3);
     p.immd(SUBC_3D, g3d::CHECK_AAM_VERSION, (2 << 16) | 2);
 
-    p.immd(
-        SUBC_3D,
-        g3d::SET_L2_CACHE_CTRL_ROP_PREFETCH_READ,
-        g3d::L2_POLICY_EVICT_NORMAL,
-    );
+    let rop_l2 = if info.cls_eng3d >= class::TURING_A {
+        g3d::L2_ROP_EVICT_NORMAL_VOLATILE
+    } else {
+        g3d::L2_POLICY_EVICT_NORMAL
+    };
+    p.immd(SUBC_3D, g3d::SET_L2_CACHE_CTRL_ROP_PREFETCH_READ, rop_l2);
     p.immd(
         SUBC_3D,
         g3d::SET_L2_CACHE_CTRL_ROP_NONINTERLOCKED_READ,
-        g3d::L2_POLICY_EVICT_NORMAL,
+        rop_l2,
     );
-    p.immd(
-        SUBC_3D,
-        g3d::SET_L2_CACHE_CTRL_ROP_INTERLOCKED_READ,
-        g3d::L2_POLICY_EVICT_NORMAL,
-    );
+    p.immd(SUBC_3D, g3d::SET_L2_CACHE_CTRL_ROP_INTERLOCKED_READ, rop_l2);
     p.immd(
         SUBC_3D,
         g3d::SET_L2_CACHE_CTRL_ROP_NONINTERLOCKED_WRITE,
-        g3d::L2_POLICY_EVICT_NORMAL,
+        rop_l2,
     );
     p.immd(
         SUBC_3D,
         g3d::SET_L2_CACHE_CTRL_ROP_INTERLOCKED_WRITE,
-        g3d::L2_POLICY_EVICT_NORMAL,
+        rop_l2,
+    );
+    p.immd(
+        SUBC_3D,
+        g3d::SET_COMPRESSION_THRESHOLD,
+        g3d::COMPRESSION_THRESHOLD_SAMPLES_16,
     );
 
     p.immd(SUBC_3D, g3d::SET_BLEND_PER_FORMAT_ENABLE, 1 << 4);
@@ -199,6 +202,8 @@ fn emit_3d_init_tail_state(p: &mut impl PushSink, info: &ChannelInitInfo) {
 
     p.immd(SUBC_3D, g3d::SET_WINDOW_ORIGIN, 0);
     p.mthd(SUBC_3D, g3d::SET_WINDOW_OFFSET_X, &[0, 0]);
+    p.immd(SUBC_3D, g3d::SET_ZCULL_BOUNDS, 0);
+    p.immd(SUBC_3D, g3d::SET_ZCULL, 1);
     p.immd(SUBC_3D, g3d::SET_ACTIVE_ZCULL_REGION, 0x3f);
     p.immd(SUBC_3D, g3d::SET_WINDOW_CLIP_ENABLE, 0);
     p.immd(SUBC_3D, g3d::SET_CLIP_ID_TEST, 0);
@@ -696,14 +701,19 @@ pub fn emit_flush_shader_data(p: &mut impl PushSink) {
     p.immd(SUBC_COMPUTE, compute::INVALIDATE_SHADER_CACHES, 0x14);
 }
 
+/// Invalidates the compute SKED QMD cache on `MAXWELL_COMPUTE_B`+.
+pub fn emit_inval_sked_caches(p: &mut impl PushSink, cls_compute: u16) {
+    if cls_compute >= class::MAXWELL_COMPUTE_B {
+        p.immd(SUBC_COMPUTE, compute::INVALIDATE_SKED_CACHES, 0);
+    }
+}
+
 /// Destination side of NVK's shader-write barrier (`nvrm_emit_invalidate_shader_data`).
 pub fn emit_invalidate_shader_data(p: &mut impl PushSink, cls_compute: u16) {
     p.immd(SUBC_3D, g3d::INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
     // `INSTRUCTION (1<<0) | GLOBAL_DATA (1<<4) | CONSTANT (1<<12) = 0x1011`
     p.immd(SUBC_3D, g3d::INVALIDATE_SHADER_CACHES_NO_WFI, 0x1011);
-    if cls_compute >= class::MAXWELL_COMPUTE_B {
-        p.immd(SUBC_COMPUTE, compute::INVALIDATE_SKED_CACHES, 0);
-    }
+    emit_inval_sked_caches(p, cls_compute);
 }
 
 /// MME DMA indirect-buffer visibility barrier (`nvrm_emit_invalidate_mme_data`).
@@ -1022,6 +1032,8 @@ pub enum ColorTargetDesc {
         layers: u32,
         /// Array layer stride in bytes.
         array_stride_b: u64,
+        /// True when the backing VRAM allocation uses a compressible PTE kind.
+        compressed: bool,
     },
     /// Pitch (linear) single-layer 2D color target.
     Linear {
@@ -1052,6 +1064,7 @@ pub fn emit_color_target(p: &mut impl PushSink, i: u32, desc: ColorTargetDesc) {
             is_3d,
             layers,
             array_stride_b,
+            compressed,
         } => {
             let mem = bitpack_u32(u32::from(y_log2), 4, 7)
                 | bitpack_u32(u32::from(z_log2), 8, 11)
@@ -1071,7 +1084,11 @@ pub fn emit_color_target(p: &mut impl PushSink, i: u32, desc: ColorTargetDesc) {
                     0,
                 ],
             );
-            p.immd(SUBC_3D, g3d::set_color_compression(i), 0);
+            p.immd(
+                SUBC_3D,
+                g3d::set_color_compression(i),
+                u32::from(compressed),
+            );
         }
         ColorTargetDesc::Linear {
             addr,
@@ -1156,6 +1173,8 @@ pub struct ZsTargetDesc {
     pub layers: u32,
     /// Separate stencil target parameters for Blackwell.
     pub stencil: Option<StencilTargetDesc>,
+    /// True when the backing depth VRAM allocation uses a compressible PTE kind.
+    pub compressed: bool,
 }
 
 /// Emits `SET_ZT_*` (and Blackwell `SET_ST_*`) for depth/stencil target.
@@ -1192,7 +1211,7 @@ pub fn emit_zs_target(p: &mut impl PushSink, cls_eng3d: u16, desc: Option<&ZsTar
         &[zs.width_el, zs.height_sa, zs.first_layer + zs.layers],
     );
     p.immd(SUBC_3D, g3d::SET_ZT_LAYER, zs.first_layer);
-    p.immd(SUBC_3D, g3d::SET_Z_COMPRESSION, 0);
+    p.immd(SUBC_3D, g3d::SET_Z_COMPRESSION, u32::from(zs.compressed));
     if cls_eng3d >= class::MAXWELL_B {
         p.immd(SUBC_3D, g3d::SET_ZT_SPARSE, 0);
     }
@@ -1283,6 +1302,71 @@ pub fn emit_clear_surfaces(p: &mut impl PushSink, cls_eng3d: u16, c: &ClearSurfa
         }
     }
     emit_pascal_a_clear_end(p, cls_eng3d);
+}
+
+/// Configures transient ZCULL region 0 for a freshly cleared single-layer depth target
+/// (matching NVK's `nvk_CmdBeginRendering` ZCULL setup in `nvk_cmd_draw.c:1524-1586`).
+pub fn emit_zcull_setup(p: &mut impl PushSink, zc: &ZcullRegion, zformat: ZcullZFormat) {
+    p.immd(SUBC_3D, g3d::SET_ACTIVE_ZCULL_REGION, 0);
+    // `SET_ZCULL_REGION_LOCATION` (start=0, count=aliquot_count) + `SET_ZCULL_REGION_ALIQUOTS`.
+    p.mthd(
+        SUBC_3D,
+        g3d::SET_ZCULL_REGION_LOCATION,
+        &[bitpack_u32(zc.aliquot_count, 16, 31), zc.aliquot_count],
+    );
+    // Transient region with no backing storage (`SET_ZCULL_STORAGE_A..D = 0`).
+    p.mthd(SUBC_3D, g3d::SET_ZCULL_STORAGE_A, &[0, 0, 0, 0]);
+    // `TYPE_Z_4X4 = 0`
+    p.immd(SUBC_3D, g3d::SET_ZCULL_REGION_FORMAT, 0);
+    // `SET_ZCULL_REGION_SIZE_{A,B,C}` + `SET_ZCULL_REGION_PIXEL_OFFSET_C`
+    p.mthd(
+        SUBC_3D,
+        g3d::SET_ZCULL_REGION_SIZE_A,
+        &[zc.width, zc.height, 1, 0],
+    );
+    // `SET_ZCULL_REGION_PIXEL_OFFSET_{A,B}`
+    p.mthd(SUBC_3D, g3d::SET_ZCULL_REGION_PIXEL_OFFSET_A, &[zc.x, zc.y]);
+    p.immd(
+        SUBC_3D,
+        g3d::SET_ZCULL_SUBREGION,
+        1 | bitpack_u32(zc.normalized_aliquots, 4, 27),
+    );
+    // `SFUNC_NEVER`, `no_invalidate=false`, `force_match=false`, `sref=0`, `smask=0`
+    p.immd(SUBC_3D, g3d::SET_ZCULL_CRITERION, 0);
+    // `ZDIR_LESS (0)` | `zformat << 16`
+    p.immd(
+        SUBC_3D,
+        g3d::SET_ZCULL_DIR_FORMAT,
+        bitpack_u32(zformat.bits(), 16, 31),
+    );
+    let sr_n = usize_from_u32(zc.subregion_count).min(zc.subregions.len());
+    p.non_inc(
+        SUBC_3D,
+        g3d::SET_ZCULL_SUBREGION_ALLOCATION,
+        &zc.subregions[..sr_n],
+    );
+    p.immd(
+        SUBC_3D,
+        g3d::ASSIGN_ZCULL_SUBREGIONS,
+        zc.subregion_algorithm,
+    );
+    // `ENABLE_TRUE (1) | TYPE_DEPTH_TEST (0 << 4)`
+    p.immd(SUBC_3D, g3d::SET_ZCULL_SUBREGION_REPORT_TYPE, 1);
+}
+
+/// Conservatively clears the active ZCULL region for a full depth clear
+/// (`nvk_cmd_draw.c:1692-1698`).
+pub fn emit_zcull_clear(p: &mut impl PushSink) {
+    p.immd(
+        SUBC_3D,
+        g3d::CLEAR_ZCULL_REGION,
+        g3d::CLEAR_ZCULL_Z_CONSERVATIVE,
+    );
+}
+
+/// Disables the active ZCULL region (`SET_ACTIVE_ZCULL_REGION = 0x3f`).
+pub fn emit_zcull_disable(p: &mut impl PushSink) {
+    p.immd(SUBC_3D, g3d::SET_ACTIVE_ZCULL_REGION, 0x3f);
 }
 
 // ---- Viewport, rasterizer, DSA & blend --------------------------------------

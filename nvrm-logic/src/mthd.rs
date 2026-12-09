@@ -122,6 +122,12 @@ pub mod g3d {
     pub const SET_VPRS_TABLE_SELECT: u32 = 0x02CC;
     /// `g3d::SET_PRIM_CIRCULAR_BUFFER_THROTTLE` hardware constant.
     pub const SET_PRIM_CIRCULAR_BUFFER_THROTTLE: u32 = 0x02D0;
+    /// `g3d::SET_ZCULL_SUBREGION` hardware constant (`cl9297.h`).
+    pub const SET_ZCULL_SUBREGION: u32 = 0x02E8;
+    /// `g3d::SET_ZCULL_SUBREGION_ALLOCATION` hardware constant (`cl9297.h`).
+    pub const SET_ZCULL_SUBREGION_ALLOCATION: u32 = 0x02F8;
+    /// `g3d::ASSIGN_ZCULL_SUBREGIONS` hardware constant (`cl9297.h`).
+    pub const ASSIGN_ZCULL_SUBREGIONS: u32 = 0x02FC;
     /// `g3d::SET_PS_OUTPUT_SAMPLE_MASK_USAGE` hardware constant.
     pub const SET_PS_OUTPUT_SAMPLE_MASK_USAGE: u32 = 0x0300;
     /// `g3d::SET_L1_CONFIGURATION` hardware constant.
@@ -134,6 +140,8 @@ pub mod g3d {
     pub const SET_SUBTILING_PERF_KNOB_A: u32 = 0x0360;
     /// `g3d::SET_SUBTILING_PERF_KNOB_B` hardware constant.
     pub const SET_SUBTILING_PERF_KNOB_B: u32 = 0x0364;
+    /// `g3d::SET_ZCULL_SUBREGION_REPORT_TYPE` hardware constant (`cl9297.h`).
+    pub const SET_ZCULL_SUBREGION_REPORT_TYPE: u32 = 0x0370;
     /// `g3d::SET_RASTER_ENABLE` hardware constant.
     pub const SET_RASTER_ENABLE: u32 = 0x037C;
 
@@ -201,6 +209,28 @@ pub mod g3d {
     pub const SET_SHADER_LOCAL_MEMORY_E: u32 = 0x07A0;
     /// `g3d::SET_TEXTURE_HEADER_VERSION` hardware constant.
     pub const SET_TEXTURE_HEADER_VERSION: u32 = 0x07AC;
+
+    // ZCULL region & storage (`cl9097.h`)
+    /// `g3d::SET_ZCULL_REGION_SIZE_A` hardware constant.
+    pub const SET_ZCULL_REGION_SIZE_A: u32 = 0x07C0;
+    /// `g3d::SET_ZCULL_REGION_LOCATION` hardware constant.
+    pub const SET_ZCULL_REGION_LOCATION: u32 = 0x07E0;
+    /// `g3d::SET_ZCULL_STORAGE_A` hardware constant.
+    pub const SET_ZCULL_STORAGE_A: u32 = 0x07E8;
+    /// `g3d::SET_ZCULL_DIR_FORMAT` hardware constant.
+    pub const SET_ZCULL_DIR_FORMAT: u32 = 0x0DBC;
+    /// `g3d::SET_ZCULL_CRITERION` hardware constant.
+    pub const SET_ZCULL_CRITERION: u32 = 0x0DD8;
+    /// `g3d::SET_COMPRESSION_THRESHOLD` hardware constant (`cl9097.h`).
+    pub const SET_COMPRESSION_THRESHOLD: u32 = 0x1220;
+    /// `g3d::CLEAR_ZCULL_REGION` hardware constant.
+    pub const CLEAR_ZCULL_REGION: u32 = 0x12C8;
+    /// `g3d::SET_ZCULL_REGION_FORMAT` hardware constant.
+    pub const SET_ZCULL_REGION_FORMAT: u32 = 0x15C8;
+    /// `g3d::SET_ZCULL_REGION_PIXEL_OFFSET_A` hardware constant.
+    pub const SET_ZCULL_REGION_PIXEL_OFFSET_A: u32 = 0x15FC;
+    /// `g3d::SET_ZCULL` hardware constant.
+    pub const SET_ZCULL: u32 = 0x1968;
 
     // Color targets (`0x0800 + j * 64`)
     /// `g3d::SET_CT_A_BASE` hardware constant.
@@ -1000,6 +1030,12 @@ pub mod g3d {
     pub const L2_POLICY_EVICT_FIRST: u32 = 0x0 << 4;
     /// `g3d::L2_POLICY_EVICT_NORMAL` hardware constant.
     pub const L2_POLICY_EVICT_NORMAL: u32 = 0x1 << 4;
+    /// `g3d::L2_ROP_EVICT_NORMAL_VOLATILE`: `POLICY_EVICT_NORMAL (0x10) | 0x1` for Turing+ ROP L2.
+    pub const L2_ROP_EVICT_NORMAL_VOLATILE: u32 = (0x1 << 4) | 0x1;
+    /// `NV9097_SET_COMPRESSION_THRESHOLD_SAMPLES__16` (`0x5`).
+    pub const COMPRESSION_THRESHOLD_SAMPLES_16: u32 = 0x5;
+    /// `NV9097_CLEAR_ZCULL_REGION`: `Z_ENABLE_TRUE (1<<0) | MAKE_CONSERVATIVE_TRUE (1<<3)`.
+    pub const CLEAR_ZCULL_Z_CONSERVATIVE: u32 = (1 << 0) | (1 << 3);
 
     /// `g3d::FILL_VIA_TRIANGLE_DISABLED` hardware constant.
     pub const FILL_VIA_TRIANGLE_DISABLED: u32 = 0x0;

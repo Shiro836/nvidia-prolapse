@@ -8,9 +8,10 @@ use core::sync::atomic::Ordering;
 use std::collections::VecDeque;
 
 use nv_rm_abi::{
-    NV_RM_PLACEMENT_GART, NV_RM_PLACEMENT_VRAM, NvRmAllocation, NvRmContextId, NvRmDevice,
-    NvRmExec, NvRmMappingId, NvRmMemoryId, NvRmToken, nv_rm_alloc, nv_rm_bind, nv_rm_check_status,
-    nv_rm_free, nv_rm_map, nv_rm_poll, nv_rm_submit_waits, nv_rm_unmap, nv_rm_va_free, nv_rm_wait,
+    NV_RM_PLACEMENT_GART, NV_RM_PLACEMENT_VRAM, NV_RM_PLACEMENT_VRAM_COMPRESSIBLE, NvRmAllocation,
+    NvRmContextId, NvRmDevice, NvRmExec, NvRmMappingId, NvRmMemoryId, NvRmToken, nv_rm_alloc,
+    nv_rm_bind, nv_rm_check_status, nv_rm_free, nv_rm_map, nv_rm_poll, nv_rm_submit_waits,
+    nv_rm_unmap, nv_rm_va_free, nv_rm_wait,
 };
 use nv_rm_core::conv::usize_from_u32;
 use nv_rm_core::units::{ByteSize, PAGE_SIZE};
@@ -260,24 +261,28 @@ pub(crate) fn bo_alloc(screen: &NvrmScreen, size: u64, domain: Domain) -> Option
 }
 
 /// Allocates a block-linear tiled VRAM image BO bound with `image.pte_kind`.
-pub(crate) fn bo_alloc_image(screen: &NvrmScreen, image: &nil_image) -> Option<Bo> {
-    let align = u64::from(image.align_B).max(PAGE_SIZE.get());
+pub(crate) fn bo_alloc_image(
+    screen: &NvrmScreen,
+    image: &nil_image,
+    compressible: bool,
+) -> Option<Bo> {
+    let min_align = if compressible {
+        1u64 << 16
+    } else {
+        PAGE_SIZE.get()
+    };
+    let align = u64::from(image.align_B).max(min_align);
     let size = ByteSize::new(image.size_B.max(1))
         .checked_align_up(ByteSize::new(align))?
         .get();
+    let placement = if compressible {
+        NV_RM_PLACEMENT_VRAM_COMPRESSIBLE
+    } else {
+        NV_RM_PLACEMENT_VRAM
+    };
     let mut alloc = NvRmAllocation::default();
     // SAFETY: `screen.rm` is a live RM device.
-    let status = unsafe {
-        nv_rm_alloc(
-            screen.rm,
-            size,
-            align,
-            NV_RM_PLACEMENT_VRAM,
-            0,
-            0,
-            &raw mut alloc,
-        )
-    };
+    let status = unsafe { nv_rm_alloc(screen.rm, size, align, placement, 0, 0, &raw mut alloc) };
     if status != 0 {
         log_err(format_args!(
             "nv_rm_alloc(image {size} B, align {align}) failed: {status}"
@@ -443,34 +448,80 @@ pub(crate) fn shader_arena_grow_locked(screen: &NvrmScreen, arena: &mut ShaderAr
     true
 }
 
-/// Uploads compiled shader bytes into the non-CPU-mapped VRAM shader arena via copy engine.
-pub(crate) fn shader_heap_write(screen: &NvrmScreen, dst_va: u64, data: &[u8]) {
-    let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
-    let push_dw = copy_buffer_dw(size);
-    let data_off = (u64::from(push_dw) * 4).next_multiple_of(PAGE_SIZE.get());
-    let Some(mut staging) = bo_alloc(screen, data_off + size, Domain::Gart) else {
-        fatal(format_args!(
-            "shader upload: {size} B GART staging allocation failed"
-        ));
-    };
-    let data_off_u = usize::try_from(data_off).unwrap_or(usize::MAX);
-    // SAFETY: `staging.map` is a valid persistent GART mapping of `data_off + size` bytes.
-    let dst_ptr = unsafe { staging.map.cast::<u8>().add(data_off_u) };
-    // SAFETY: `dst_ptr` points to `data.len()` writable bytes inside `staging.map`.
-    let dst_bytes = unsafe { core::slice::from_raw_parts_mut(dst_ptr, data.len()) };
-    dst_bytes.copy_from_slice(data);
+/// Uploads shader header and code asynchronously into the VRAM shader arena via copy engine
+/// using a single pooled GART staging buffer recycled back into `screen.bo_cache` on completion.
+pub(crate) fn shader_heap_upload_pair(
+    screen: &NvrmScreen,
+    hdr_va: u64,
+    hdr_data: &[u8],
+    code_va: u64,
+    code_data: &[u8],
+) {
+    if hdr_data.is_empty() && code_data.is_empty() {
+        return;
+    }
+    let hdr_size = u64::try_from(hdr_data.len()).unwrap_or(u64::MAX);
+    let code_size = u64::try_from(code_data.len()).unwrap_or(u64::MAX);
+    let push_dw = copy_buffer_dw(hdr_size) + copy_buffer_dw(code_size);
+    let hdr_off = (u64::from(push_dw) * 4).next_multiple_of(PAGE_SIZE.get());
+    let code_off = (hdr_off + hdr_size).next_multiple_of(64);
+    let needed = code_off + code_size;
+    let alloc_size = needed
+        .max(PAGE_SIZE.get())
+        .checked_next_power_of_two()
+        .unwrap_or(needed.next_multiple_of(PAGE_SIZE.get()));
+
+    let staging = bo_cache_get(screen, alloc_size, Domain::Gart).unwrap_or_else(|| {
+        let Some(bo) = bo_alloc(screen, alloc_size, Domain::Gart) else {
+            fatal(format_args!(
+                "shader upload: {alloc_size} B GART staging allocation failed"
+            ));
+        };
+        bo
+    });
+
+    if !hdr_data.is_empty() {
+        let hdr_off_u = usize::try_from(hdr_off).unwrap_or(usize::MAX);
+        // SAFETY: `staging.map` is a valid persistent GART mapping of `alloc_size >= needed` bytes.
+        let dst_ptr = unsafe { staging.map.cast::<u8>().add(hdr_off_u) };
+        // SAFETY: `dst_ptr` points to `hdr_data.len()` writable bytes inside `staging.map`.
+        let dst_bytes = unsafe { core::slice::from_raw_parts_mut(dst_ptr, hdr_data.len()) };
+        dst_bytes.copy_from_slice(hdr_data);
+    }
+    if !code_data.is_empty() {
+        let code_off_u = usize::try_from(code_off).unwrap_or(usize::MAX);
+        // SAFETY: `staging.map` is a valid persistent GART mapping of `alloc_size >= needed` bytes.
+        let dst_ptr = unsafe { staging.map.cast::<u8>().add(code_off_u) };
+        // SAFETY: `dst_ptr` points to `code_data.len()` writable bytes inside `staging.map`.
+        let dst_bytes = unsafe { core::slice::from_raw_parts_mut(dst_ptr, code_data.len()) };
+        dst_bytes.copy_from_slice(code_data);
+    }
 
     let push_dw_u = usize_from_u32(push_dw);
     // SAFETY: `staging.map` is page-aligned (`u32`-aligned) with at least `push_dw * 4` bytes.
     let push_slice =
         unsafe { core::slice::from_raw_parts_mut(staging.map.cast::<u32>(), push_dw_u) };
     let mut push = SlicePush::new(push_slice);
-    emit_copy_buffer(&mut push, dst_va, staging.va + data_off, size);
-    let size_b = u32::try_from(push.len() * 4).unwrap_or(u32::MAX);
-    if submit_wait(screen, staging.va, size_b).is_none() {
-        fatal(format_args!("shader upload: copy-engine submission failed"));
+    if !hdr_data.is_empty() {
+        emit_copy_buffer(&mut push, hdr_va, staging.va + hdr_off, hdr_size);
     }
-    bo_free(screen, &mut staging);
+    if !code_data.is_empty() {
+        emit_copy_buffer(&mut push, code_va, staging.va + code_off, code_size);
+    }
+    let size_b = u32::try_from(push.len() * 4).unwrap_or(u32::MAX);
+    let exec = NvRmExec {
+        address: staging.va,
+        size_B: size_b,
+        flags: 0,
+    };
+    let Some(token) = submit_async(screen, &[exec], &[]) else {
+        fatal(format_args!(
+            "shader upload: async copy-engine submission failed"
+        ));
+    };
+    // Recycle into `screen.bo_cache` tagged with `token`: `bo_cache_get` waits for `token_done`
+    // before reuse, and eviction uses `nv_rm_va_free` which defers unbind/free past `token`.
+    bo_cache_put(screen, staging, Domain::Gart, token);
 }
 
 // ---- RM channel submission & completion -------------------------------------
