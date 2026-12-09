@@ -3747,12 +3747,24 @@ Device Minor: \t 0
     }
 
     #[test]
-    #[ignore = "needs an accessible NVIDIA GPU on 620+ RM where CHANNEL_GROUP=32B and CTXSHARE=16B"]
+    #[ignore = "needs an accessible NVIDIA GPU on 620+ RM where CHANNEL_GROUP=32B, CTXSHARE=16B, SCHEDULE=3B"]
     fn live_shrunk_tail_probe_recovers_channel_group_and_ctxshare() {
-        // Start provisionally from 615.71.09 (CHANNEL_GROUP=28B, CTXSHARE=12B)
-        // against live 620+ RM (CHANNEL_GROUP=32B, CTXSHARE=16B): both are -4B
-        // tail-append structs and must recover via +4 tail probing and pass the canary.
-        let compat = Compat::provisional_for_test("625.00.01", "615.71.09");
+        // Start provisionally from 615.71.09 (CHANNEL_GROUP=28B [-4B], CTXSHARE=12B [-4B])
+        // with NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS also shrunk to 2B [-1B, as in 570].
+        // Against live 620+ RM:
+        //  - NV_ESC_RM_ALLOC (CHANNEL_GROUP/CTXSHARE): RM copies sizeof(kernel_struct)
+        //    directly from/to the zero-padded provisional guard slack (no heap overflow,
+        //    zeroed tail fields).
+        //  - NV_ESC_RM_CONTROL (GPFIFO_SCHEDULE): RM strictly rejects paramsSize=2 with
+        //    NV_ERR_INVALID_PARAM_STRUCT (0x3a); active tail-probing recovers +1 -> 3B
+        //    and records the probed size.
+        //  - The in-process GPU CE copy + semaphore release canary verifies exact readback.
+        let compat = Compat::provisional_with_shrunk_layout_for_test(
+            "625.00.01",
+            "615.71.09",
+            "NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS",
+            2,
+        );
         assert_eq!(
             compat
                 .layout_size("NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS")
@@ -3765,6 +3777,12 @@ Device Minor: \t 0
                 .unwrap(),
             12
         );
+        assert_eq!(
+            compat
+                .layout_size("NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS")
+                .unwrap(),
+            2
+        );
         let t0 = std::time::Instant::now();
         let client = Client::open_with_compat(compat, false).unwrap();
         let card = client.select_card(None).unwrap();
@@ -3774,19 +3792,20 @@ Device Minor: \t 0
         assert_eq!(
             client
                 .compat
-                .layout_size("NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS")
+                .layout_size("NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS")
                 .unwrap(),
-            32
+            3
         );
-        assert_eq!(
+        assert!(
             client
                 .compat
-                .layout_size("NV_CTXSHARE_ALLOCATION_PARAMETERS")
-                .unwrap(),
-            16
+                .probed_tail_sizes()
+                .contains(&("NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS".to_owned(), 3)),
+            "expected probed schedule size in {:?}",
+            client.compat.probed_tail_sizes()
         );
         eprintln!(
-            "shrunk-tail 615->620 probe + canary passed in {elapsed_ms:.2} ms: {:?}",
+            "shrunk-tail 615->620 (CHANNEL_GROUP -4B, CTXSHARE -4B, SCHEDULE -1B) probe + canary passed in {elapsed_ms:.2} ms: {:?}",
             client.compat.probed_tail_sizes()
         );
         drop(device);

@@ -22,8 +22,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check compat_data.rs and provenance sync
-        run: python3 rm/tools/driver-profile.py apply --check
+      - name: Check compat_data.rs, provenance, and external binary export
+        run: |
+          python3 rm/tools/driver-profile.py apply --check
+          python3 rm/tools/driver-profile.py export-profiles --out /tmp/profiles.bin
+          python3 rm/tools/driver-profile.py verify-profiles /tmp/profiles.bin --against-compat
 
   verify-profiles:
     runs-on: ubuntu-latest

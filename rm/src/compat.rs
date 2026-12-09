@@ -15,12 +15,14 @@
 //! Logical caller structures use the canonical `615.71.09` schema; only named
 //! initialized fields cross the boundary.
 use crate::rm::{Error, Result};
-use nv_rm_core::conv::u64_from_usize;
+use nv_rm_core::conv::{u64_from_usize, usize_from_u32};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
     ffi::c_void,
+    io,
     mem::size_of,
+    path::Path,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -112,7 +114,6 @@ impl OwnedProfile {
 #[derive(Clone, Debug)]
 enum ProfileSource {
     Static(&'static Profile),
-    #[allow(dead_code, reason = "populated by external profile loader")]
     Owned(Arc<OwnedProfile>),
 }
 impl ProfileSource {
@@ -212,13 +213,474 @@ enum Resolution {
     },
 }
 
-/// Process-wide cache of canary-verified profiles for unknown newer major
-/// branches, keyed by `(pid, driver_version)` so forked children re-validate
-/// rather than inheriting parent-process assumptions (RUST.md §13).
-static VERIFIED_PROBED_CACHE: OnceLock<Mutex<HashMap<(u32, String), Compat>>> = OnceLock::new();
+type VerifiedCacheKey = (u32, String, u32);
+type VerifiedCacheMap = HashMap<VerifiedCacheKey, Compat>;
 
-fn verified_cache() -> &'static Mutex<HashMap<(u32, String), Compat>> {
+/// Process-wide cache of canary-verified profiles for unknown newer major
+/// branches, keyed by `(pid, driver_version, base_major)` so forked children
+/// and newly loaded external profiles never reuse stale entries (RUST.md §13).
+static VERIFIED_PROBED_CACHE: OnceLock<Mutex<VerifiedCacheMap>> = OnceLock::new();
+
+fn verified_cache() -> &'static Mutex<VerifiedCacheMap> {
     VERIFIED_PROBED_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Optional default path for externally distributed binary RM ABI profiles.
+pub(crate) const DEFAULT_EXTERNAL_PROFILES_PATH: &str = "/vendor/etc/nvrm/profiles.bin";
+const EXTERNAL_PROFILES_ENV: &str = "NV_RM_PROFILES_PATH";
+const EXTERNAL_MAGIC: &[u8; 8] = b"NVRMPROF";
+const EXTERNAL_FORMAT_VERSION: u16 = 1;
+const EXTERNAL_HEADER_LEN: usize = 24;
+const EXTERNAL_MAX_FILE_LEN: usize = 1024 * 1024;
+const EXTERNAL_MAX_STRUCT_SIZE: usize = 65536;
+const STANDALONE_BASE_PROFILE: u16 = u16::MAX;
+
+/// Zero-initialized tail slack reserved past `wire_len` on provisional and
+/// canary-verified newer major branches.
+///
+/// NVIDIA RM's `serverAllocApiCopyIn` / `serverAllocApiCopyOut`
+/// (`open-gpu-kernel-modules` `alloc_free.c`, `param_copy.c:rmapiParamsCopyInit`)
+/// copies the kernel's `sizeof(struct)` bytes from/to `pAllocParms` rather than
+/// `NVOS21.paramsSize`. Keeping zero-filled slack inside the owned `Vec<u8>`
+/// ensures `copy_from_user` reads deterministic zeros for appended tail fields
+/// and `copy_to_user` cannot overflow the heap allocation.
+const PROVISIONAL_GUARD_BYTES: usize = 256;
+
+/// Standard IEEE 802.3 CRC-32 (reflected polynomial `0xedb8_8320`), matching
+/// Python's `zlib.crc32(data) & 0xFFFFFFFF`.
+pub(crate) fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Decoded external binary profile table (`NVRMPROF` v1).
+#[derive(Debug, Clone)]
+pub(crate) struct ExternalProfiles {
+    pub(crate) major_branches: Box<[(u32, Arc<OwnedProfile>)]>,
+    pub(crate) overrides: Box<[(Box<str>, Arc<OwnedProfile>)]>,
+}
+
+type ProfileBuilderEntry = (BTreeMap<Box<str>, OwnedLayout>, BTreeMap<Box<str>, u64>);
+
+struct Cursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+impl<'a> Cursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+    fn read_bytes(&mut self, len: usize, what: &str) -> Result<&'a [u8]> {
+        let end = self.pos.checked_add(len).ok_or_else(|| {
+            Error::Contract(format!("external profiles: offset overflow reading {what}"))
+        })?;
+        let slice = self.data.get(self.pos..end).ok_or_else(|| {
+            Error::Contract(format!(
+                "external profiles: truncated while reading {what} (need {len} B at offset {}, total {} B)",
+                self.pos,
+                self.data.len()
+            ))
+        })?;
+        self.pos = end;
+        Ok(slice)
+    }
+    fn read_u8(&mut self, what: &str) -> Result<u8> {
+        Ok(self.read_bytes(1, what)?[0])
+    }
+    fn read_u16(&mut self, what: &str) -> Result<u16> {
+        let b = self.read_bytes(2, what)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+    fn read_u32(&mut self, what: &str) -> Result<u32> {
+        let b = self.read_bytes(4, what)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn read_u64(&mut self, what: &str) -> Result<u64> {
+        let b = self.read_bytes(8, what)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+}
+
+impl ExternalProfiles {
+    /// Parse and validate a checksummed `NVRMPROF` v1 binary profile file.
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < EXTERNAL_HEADER_LEN {
+            return Err(Error::Contract(format!(
+                "external profiles: file too small ({} B < {EXTERNAL_HEADER_LEN} B header)",
+                bytes.len()
+            )));
+        }
+        if bytes.len() > EXTERNAL_MAX_FILE_LEN {
+            return Err(Error::Contract(format!(
+                "external profiles: file too large ({} B > {EXTERNAL_MAX_FILE_LEN} B limit)",
+                bytes.len()
+            )));
+        }
+        let mut header = Cursor::new(&bytes[..EXTERNAL_HEADER_LEN]);
+        let magic = header.read_bytes(8, "header magic")?;
+        if magic != EXTERNAL_MAGIC {
+            return Err(Error::Contract(
+                "external profiles: invalid magic (expected NVRMPROF)".into(),
+            ));
+        }
+        let version = header.read_u16("format version")?;
+        if version != EXTERNAL_FORMAT_VERSION {
+            return Err(Error::Contract(format!(
+                "external profiles: unsupported format version {version} (expected {EXTERNAL_FORMAT_VERSION})"
+            )));
+        }
+        let flags = header.read_u16("header flags")?;
+        if flags != 0 {
+            return Err(Error::Contract(format!(
+                "external profiles: unsupported non-zero flags {flags:#x}"
+            )));
+        }
+        let payload_len = usize_from_u32(header.read_u32("payload length")?);
+        let expected_crc = header.read_u32("payload CRC32")?;
+        let min_supported_major = header.read_u32("min_supported_major")?;
+        if min_supported_major < data::MIN_SUPPORTED_MAJOR {
+            return Err(Error::Contract(format!(
+                "external profiles: min_supported_major {min_supported_major} < {}",
+                data::MIN_SUPPORTED_MAJOR
+            )));
+        }
+        let payload = &bytes[EXTERNAL_HEADER_LEN..];
+        if payload.len() != payload_len {
+            return Err(Error::Contract(format!(
+                "external profiles: payload length mismatch (header says {payload_len} B, actual {} B)",
+                payload.len()
+            )));
+        }
+        let actual_crc = crc32_ieee(payload);
+        if actual_crc != expected_crc {
+            return Err(Error::Contract(format!(
+                "external profiles: CRC32 mismatch (header {expected_crc:#010x}, computed {actual_crc:#010x})"
+            )));
+        }
+
+        let mut cur = Cursor::new(payload);
+        // 1. String table.
+        let string_count = usize::from(cur.read_u16("string_count")?);
+        let mut strings: Vec<Box<str>> = Vec::with_capacity(string_count);
+        for index in 0..string_count {
+            let len = usize::from(cur.read_u8("string len")?);
+            if len == 0 {
+                return Err(Error::Contract(format!(
+                    "external profiles: empty string at index {index}"
+                )));
+            }
+            let raw = cur.read_bytes(len, "string bytes")?;
+            if raw.contains(&0) {
+                return Err(Error::Contract(format!(
+                    "external profiles: NUL byte in string at index {index}"
+                )));
+            }
+            let s = std::str::from_utf8(raw).map_err(|error| {
+                Error::Contract(format!(
+                    "external profiles: invalid UTF-8 in string {index}: {error}"
+                ))
+            })?;
+            strings.push(s.into());
+        }
+        let get_str = |id: u16, what: &str| -> Result<&str> {
+            strings
+                .get(usize::from(id))
+                .map(AsRef::as_ref)
+                .ok_or_else(|| {
+                    Error::Contract(format!(
+                        "external profiles: out-of-range {what} string index {id} (table has {})",
+                        strings.len()
+                    ))
+                })
+        };
+
+        // 2. Layouts table.
+        let layout_count = usize::from(cur.read_u16("layout_count")?);
+        let mut layouts: Vec<OwnedLayout> = Vec::with_capacity(layout_count);
+        for index in 0..layout_count {
+            let name = get_str(cur.read_u16("layout name_id")?, "layout name")?;
+            let size = usize_from_u32(cur.read_u32("layout size")?);
+            if size > EXTERNAL_MAX_STRUCT_SIZE {
+                return Err(Error::Contract(format!(
+                    "external profiles: layout {name} size {size} exceeds {EXTERNAL_MAX_STRUCT_SIZE}"
+                )));
+            }
+            let field_count = usize::from(cur.read_u16("layout field_count")?);
+            let mut fields = Vec::with_capacity(field_count);
+            for _ in 0..field_count {
+                let fname = get_str(cur.read_u16("field name_id")?, "field name")?;
+                let offset = usize::from(cur.read_u16("field offset")?);
+                let len = usize::from(cur.read_u16("field len")?);
+                if offset.checked_add(len).is_none_or(|end| end > size) {
+                    return Err(Error::Contract(format!(
+                        "external profiles: layout {index} ({name}) field {fname} \
+                         ({offset}..+{len}) exceeds struct size {size}"
+                    )));
+                }
+                fields.push(OwnedField {
+                    name: fname.into(),
+                    offset,
+                    len,
+                });
+            }
+            layouts.push(OwnedLayout {
+                name: name.into(),
+                size,
+                fields: fields.into_boxed_slice(),
+            });
+        }
+
+        // 3. Constants pool.
+        let const_count = usize::from(cur.read_u16("const_count")?);
+        let mut const_pool: Vec<(Box<str>, u64)> = Vec::with_capacity(const_count);
+        for _ in 0..const_count {
+            let name = get_str(cur.read_u16("const name_id")?, "constant name")?;
+            let value = cur.read_u64("const value")?;
+            const_pool.push((name.into(), value));
+        }
+
+        // 4. Profiles table (delta-decoded in topological order: base_profile < i).
+        let profile_count = usize::from(cur.read_u16("profile_count")?);
+        if profile_count == 0 {
+            return Err(Error::Contract(
+                "external profiles: profile_count must be at least 1".into(),
+            ));
+        }
+        let mut profile_maps: Vec<ProfileBuilderEntry> = Vec::with_capacity(profile_count);
+        let mut profiles: Vec<Arc<OwnedProfile>> = Vec::with_capacity(profile_count);
+        for index in 0..profile_count {
+            let base = cur.read_u16("profile base_profile")?;
+            let rem_layouts = usize::from(cur.read_u16("removed_layout_count")?);
+            let add_layouts = usize::from(cur.read_u16("added_layout_count")?);
+            let rem_consts = usize::from(cur.read_u16("removed_const_count")?);
+            let add_consts = usize::from(cur.read_u16("added_const_count")?);
+
+            let (mut lmap, mut cmap) = if base == STANDALONE_BASE_PROFILE {
+                if rem_layouts != 0 || rem_consts != 0 {
+                    return Err(Error::Contract(format!(
+                        "external profiles: standalone profile {index} cannot have removals"
+                    )));
+                }
+                (BTreeMap::new(), BTreeMap::new())
+            } else {
+                let base_idx = usize::from(base);
+                if base_idx >= index {
+                    return Err(Error::Contract(format!(
+                        "external profiles: profile {index} base_profile {base_idx} must precede {index}"
+                    )));
+                }
+                profile_maps[base_idx].clone()
+            };
+
+            for _ in 0..rem_layouts {
+                let name = get_str(cur.read_u16("removed layout name_id")?, "removed layout")?;
+                lmap.remove(name);
+            }
+            for _ in 0..add_layouts {
+                let lid = usize::from(cur.read_u16("added layout_id")?);
+                let layout = layouts.get(lid).ok_or_else(|| {
+                    Error::Contract(format!(
+                        "external profiles: profile {index} references out-of-range layout {lid}"
+                    ))
+                })?;
+                lmap.insert(layout.name.clone(), layout.clone());
+            }
+            for _ in 0..rem_consts {
+                let name = get_str(cur.read_u16("removed const name_id")?, "removed constant")?;
+                cmap.remove(name);
+            }
+            for _ in 0..add_consts {
+                let cid = usize::from(cur.read_u16("added const_id")?);
+                let (cname, cval) = const_pool.get(cid).ok_or_else(|| {
+                    Error::Contract(format!(
+                        "external profiles: profile {index} references out-of-range constant {cid}"
+                    ))
+                })?;
+                cmap.insert(cname.clone(), *cval);
+            }
+
+            let owned = Arc::new(OwnedProfile {
+                layouts: lmap
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+                constants: cmap
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), v))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            });
+            profile_maps.push((lmap, cmap));
+            profiles.push(owned);
+        }
+
+        // 5. Major branches table (strictly increasing majors >= min_supported_major).
+        let branch_count = usize::from(cur.read_u16("branch_count")?);
+        let mut major_branches = Vec::with_capacity(branch_count);
+        let mut prev_major: Option<u32> = None;
+        for _ in 0..branch_count {
+            let major = cur.read_u32("branch major")?;
+            let pid = usize::from(cur.read_u16("branch profile_idx")?);
+            if major < min_supported_major {
+                return Err(Error::Contract(format!(
+                    "external profiles: major branch {major} < min_supported_major {min_supported_major}"
+                )));
+            }
+            if prev_major.is_some_and(|prev| major <= prev) {
+                return Err(Error::Contract(format!(
+                    "external profiles: major branch {major} is out of order or duplicated"
+                )));
+            }
+            let profile = profiles.get(pid).ok_or_else(|| {
+                Error::Contract(format!(
+                    "external profiles: major branch {major} references out-of-range profile {pid}"
+                ))
+            })?;
+            prev_major = Some(major);
+            major_branches.push((major, Arc::clone(profile)));
+        }
+
+        // 6. Per-version overrides table.
+        let override_count = usize::from(cur.read_u16("override_count")?);
+        let mut overrides = Vec::with_capacity(override_count);
+        let mut seen_overrides = std::collections::HashSet::with_capacity(override_count);
+        for _ in 0..override_count {
+            let ver = get_str(cur.read_u16("override version_str_id")?, "override version")?;
+            let pid = usize::from(cur.read_u16("override profile_idx")?);
+            let major = parse_driver_major(ver)?;
+            if major < min_supported_major {
+                return Err(Error::Contract(format!(
+                    "external profiles: override {ver} major {major} < min_supported_major {min_supported_major}"
+                )));
+            }
+            if !seen_overrides.insert(ver.to_owned()) {
+                return Err(Error::Contract(format!(
+                    "external profiles: duplicate override version {ver}"
+                )));
+            }
+            let profile = profiles.get(pid).ok_or_else(|| {
+                Error::Contract(format!(
+                    "external profiles: override {ver} references out-of-range profile {pid}"
+                ))
+            })?;
+            overrides.push((ver.into(), Arc::clone(profile)));
+        }
+
+        if cur.pos != payload.len() {
+            return Err(Error::Contract(format!(
+                "external profiles: {} trailing byte(s) after final table",
+                payload.len() - cur.pos
+            )));
+        }
+
+        Ok(Self {
+            major_branches: major_branches.into_boxed_slice(),
+            overrides: overrides.into_boxed_slice(),
+        })
+    }
+
+    /// Read and parse an external profile file from `path`.
+    pub(crate) fn load_file(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path).map_err(|error| {
+            Error::Contract(format!(
+                "failed to read external driver profiles {}: {error}",
+                path.display()
+            ))
+        })?;
+        Self::parse(&bytes).map_err(|error| {
+            Error::Contract(format!(
+                "invalid external driver profiles {}: {error}",
+                path.display()
+            ))
+        })
+    }
+
+    fn override_for(&self, version: &str) -> Option<&Arc<OwnedProfile>> {
+        self.overrides
+            .iter()
+            .find(|(v, _)| v.as_ref() == version)
+            .map(|(_, p)| p)
+    }
+
+    fn branch_for(&self, major: u32) -> Option<&Arc<OwnedProfile>> {
+        self.major_branches
+            .iter()
+            .find(|(m, _)| *m == major)
+            .map(|(_, p)| p)
+    }
+
+    fn latest_branch(&self) -> Option<(u32, &Arc<OwnedProfile>)> {
+        self.major_branches.last().map(|(m, p)| (*m, p))
+    }
+}
+
+fn current_pid() -> u32 {
+    #[cfg(miri)]
+    {
+        1
+    }
+    #[cfg(not(miri))]
+    {
+        std::process::id()
+    }
+}
+
+/// Cached result of checking the optional default path `/vendor/etc/nvrm/profiles.bin`.
+#[cfg(not(miri))]
+static DEFAULT_EXTERNAL_PROFILES: OnceLock<
+    std::result::Result<Option<Arc<ExternalProfiles>>, String>,
+> = OnceLock::new();
+
+#[cfg(miri)]
+fn load_active_external_profiles() -> Result<Option<Arc<ExternalProfiles>>> {
+    Ok(None)
+}
+
+#[cfg(not(miri))]
+fn load_active_external_profiles() -> Result<Option<Arc<ExternalProfiles>>> {
+    if let Some(env_path) = std::env::var_os(EXTERNAL_PROFILES_ENV)
+        && !env_path.is_empty()
+    {
+        let path = Path::new(&env_path);
+        return ExternalProfiles::load_file(path)
+            .map(|table| Some(Arc::new(table)))
+            .map_err(|error| {
+                Error::Contract(format!(
+                    "{EXTERNAL_PROFILES_ENV} ({}): {error}",
+                    path.display()
+                ))
+            });
+    }
+    let cached = DEFAULT_EXTERNAL_PROFILES.get_or_init(|| {
+        let path = Path::new(DEFAULT_EXTERNAL_PROFILES_PATH);
+        match std::fs::read(path) {
+            Ok(bytes) => ExternalProfiles::parse(&bytes)
+                .map(|table| Some(Arc::new(table)))
+                .map_err(|error| {
+                    format!(
+                        "corrupt external driver profiles {DEFAULT_EXTERNAL_PROFILES_PATH}: {error}"
+                    )
+                }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!(
+                "failed to read external driver profiles {DEFAULT_EXTERNAL_PROFILES_PATH}: {error}"
+            )),
+        }
+    });
+    match cached {
+        Ok(opt) => Ok(opt.clone()),
+        Err(message) => Err(Error::Contract(message.clone())),
+    }
 }
 
 /// Parse the leading major version number of a dotted NVIDIA driver release
@@ -278,21 +740,48 @@ pub(crate) struct Compat {
     resolution: Resolution,
 }
 impl Compat {
-    /// Resolve the RM ABI profile for `version`.
+    /// Resolve the RM ABI profile for `version`, applying any external profile
+    /// table configured via `NV_RM_PROFILES_PATH` or `/vendor/etc/nvrm/profiles.bin`.
     ///
-    /// - Checks exact per-version exception overrides first.
-    /// - Checks major-branch mappings next (`535.*` .. `621.*`).
+    /// - Checks exact per-version exception overrides first (external, then compiled-in).
+    /// - Checks major-branch mappings next (external, then compiled-in).
     /// - Refuses unsupported older branches (`< 535`) and unmapped historical
     ///   gaps (`<= max_known_major`) loudly.
     /// - Unknown newer major branches (`> max_known_major`) return a cached
     ///   canary-verified profile if already proven in this process, or a
-    ///   provisional profile based on the latest known branch.
+    ///   provisional profile based on the latest known branch (external or compiled-in).
     pub(crate) fn for_version(version: &str) -> Result<Self> {
+        let external = load_active_external_profiles()?;
+        Self::for_version_with_external(version, external.as_deref())
+    }
+
+    pub(crate) fn for_version_with_external(
+        version: &str,
+        external: Option<&ExternalProfiles>,
+    ) -> Result<Self> {
         let major = parse_driver_major(version)?;
+        if let Some(ext) = external
+            && let Some(profile) = ext.override_for(version)
+        {
+            return Ok(Self {
+                version: Cow::Owned(version.to_owned()),
+                profile: ProfileSource::Owned(Arc::clone(profile)),
+                resolution: Resolution::Known,
+            });
+        }
         if let Some(&(exact, profile)) = data::OVERRIDES.iter().find(|(v, _)| *v == version) {
             return Ok(Self {
                 version: Cow::Borrowed(exact),
                 profile: ProfileSource::Static(profile),
+                resolution: Resolution::Known,
+            });
+        }
+        if let Some(ext) = external
+            && let Some(profile) = ext.branch_for(major)
+        {
+            return Ok(Self {
+                version: Cow::Owned(version.to_owned()),
+                profile: ProfileSource::Owned(Arc::clone(profile)),
                 resolution: Resolution::Known,
             });
         }
@@ -309,21 +798,28 @@ impl Compat {
                 data::MIN_SUPPORTED_MAJOR
             )));
         }
-        if major <= data::MAX_KNOWN_MAJOR {
+        let (max_known_major, latest_profile) =
+            match external.and_then(ExternalProfiles::latest_branch) {
+                Some((ext_major, ext_profile)) if ext_major >= data::MAX_KNOWN_MAJOR => {
+                    (ext_major, ProfileSource::Owned(Arc::clone(ext_profile)))
+                }
+                _ => (data::MAX_KNOWN_MAJOR, ProfileSource::Static(data::LATEST)),
+            };
+        if major <= max_known_major {
             return Err(Error::Contract(format!(
                 "NVIDIA {version}: unmapped historical driver branch {major}; no ABI profile exists for this branch"
             )));
         }
-        let pid = std::process::id();
+        let pid = current_pid();
         if let Ok(guard) = verified_cache().lock()
-            && let Some(cached) = guard.get(&(pid, version.to_owned()))
+            && let Some(cached) = guard.get(&(pid, version.to_owned(), max_known_major))
         {
             return Ok(cached.clone());
         }
         Ok(Self::provisional_from(
             version.to_owned(),
-            ProfileSource::Static(data::LATEST),
-            data::MAX_KNOWN_MAJOR,
+            latest_profile,
+            max_known_major,
         ))
     }
 
@@ -346,6 +842,62 @@ impl Compat {
         let base = Self::for_version(base_version).expect("test base version must exist");
         let base_major = parse_driver_major(base_version).expect("test base major");
         Self::provisional_from(simulated_version.to_owned(), base.profile, base_major)
+    }
+
+    /// Construct a provisional profile from `base_version` with one layout's size
+    /// replaced by a smaller target size (e.g. 2-byte `NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS`
+    /// from 570) to verify real RM `0x3a` tail-size probing on live hardware.
+    #[cfg(test)]
+    pub(crate) fn provisional_with_shrunk_layout_for_test(
+        simulated_version: &str,
+        base_version: &str,
+        layout_name: &str,
+        shrunk_size: usize,
+    ) -> Self {
+        let base = Self::for_version(base_version).expect("test base version must exist");
+        let base_major = parse_driver_major(base_version).expect("test base major");
+        let ProfileSource::Static(static_profile) = base.profile else {
+            panic!("expected static base profile");
+        };
+        let layouts: Vec<OwnedLayout> = static_profile
+            .layouts
+            .iter()
+            .map(|&(name, layout)| {
+                let size = if name == layout_name {
+                    shrunk_size
+                } else {
+                    layout.size
+                };
+                let fields: Vec<OwnedField> = layout
+                    .fields
+                    .iter()
+                    .filter(|f| f.offset + f.len <= size)
+                    .map(|f| OwnedField {
+                        name: f.name.into(),
+                        offset: f.offset,
+                        len: f.len,
+                    })
+                    .collect();
+                OwnedLayout {
+                    name: name.into(),
+                    size,
+                    fields: fields.into_boxed_slice(),
+                }
+            })
+            .collect();
+        let constants: Vec<(Box<str>, u64)> = static_profile
+            .constants
+            .iter()
+            .map(|&(k, v)| (k.into(), v))
+            .collect();
+        Self::provisional_from(
+            simulated_version.to_owned(),
+            ProfileSource::Owned(Arc::new(OwnedProfile {
+                layouts: layouts.into_boxed_slice(),
+                constants: constants.into_boxed_slice(),
+            })),
+            base_major,
+        )
     }
 
     /// Whether this profile is provisional and still requires the in-process
@@ -433,7 +985,10 @@ impl Compat {
                 },
             };
             if let Ok(mut guard) = verified_cache().lock() {
-                guard.insert((std::process::id(), self.version.to_string()), frozen);
+                guard.insert(
+                    (current_pid(), self.version.to_string(), state.base_major),
+                    frozen,
+                );
             }
         }
         Ok(())
@@ -809,10 +1364,20 @@ impl Compat {
                 ),
             ));
         }
+        let guard = match self.resolution {
+            Resolution::Known => 0,
+            Resolution::Provisional(_) | Resolution::VerifiedProbed { .. } => {
+                PROVISIONAL_GUARD_BYTES
+            }
+        };
+        let total = wire_size.checked_add(guard).ok_or_else(|| {
+            self.unsupported(name, "wire buffer size overflow with provisional guard")
+        })?;
         let mut wire = Wire {
             logical,
             target: target_handle,
-            bytes: vec![0; wire_size],
+            logical_len: wire_size,
+            bytes: vec![0; total],
         };
         let target_view = wire.target.layout();
         for field in logical.fields {
@@ -843,11 +1408,12 @@ impl Compat {
 pub(crate) struct Wire {
     logical: &'static Layout,
     target: WireTarget,
+    logical_len: usize,
     bytes: Vec<u8>,
 }
 impl Wire {
     pub(crate) fn len(&self) -> usize {
-        self.bytes.len()
+        self.logical_len
     }
     pub(crate) fn pointer(&mut self) -> *mut c_void {
         self.bytes.as_mut_ptr().cast()
@@ -1952,6 +2518,259 @@ mod tests {
             put(&mut wire, "addrSpaceType", 3);
             wire.unpack(&mut space).unwrap();
             assert_eq!(space, [1, 2, 3]);
+        }
+    }
+
+    fn build_test_nvrmprof(payload: &[u8], min_major: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(EXTERNAL_HEADER_LEN + payload.len());
+        out.extend_from_slice(EXTERNAL_MAGIC);
+        out.extend_from_slice(&EXTERNAL_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&crc32_ieee(payload).to_le_bytes());
+        out.extend_from_slice(&min_major.to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn encode_minimal_valid_payload(extra_major: u32, override_ver: Option<&str>) -> Vec<u8> {
+        let mut strings: Vec<&str> = vec![
+            "NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS",
+            "hVASpace",
+            "NV_IOCTL_MAGIC",
+        ];
+        let ov_id = override_ver.map(|v| {
+            let id = u16::try_from(strings.len()).unwrap();
+            strings.push(v);
+            id
+        });
+        let mut p = Vec::new();
+        // 1. Strings.
+        p.extend_from_slice(&u16::try_from(strings.len()).unwrap().to_le_bytes());
+        for s in &strings {
+            p.push(u8::try_from(s.len()).unwrap());
+            p.extend_from_slice(s.as_bytes());
+        }
+        // 2. Layouts: 2 layouts (size 32 and size 36).
+        p.extend_from_slice(&2u16.to_le_bytes());
+        for size in [32u32, 36u32] {
+            p.extend_from_slice(&0u16.to_le_bytes()); // name_id 0
+            p.extend_from_slice(&size.to_le_bytes());
+            p.extend_from_slice(&1u16.to_le_bytes()); // 1 field
+            p.extend_from_slice(&1u16.to_le_bytes()); // hVASpace
+            p.extend_from_slice(&8u16.to_le_bytes()); // offset 8
+            p.extend_from_slice(&4u16.to_le_bytes()); // len 4
+        }
+        // 3. Constants: 1 constant.
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&2u16.to_le_bytes());
+        p.extend_from_slice(&0x46u64.to_le_bytes());
+        // 4. Profiles: P0 standalone (layout 0, const 0), P1 delta from P0 (layout 1).
+        p.extend_from_slice(&2u16.to_le_bytes());
+        // P0
+        p.extend_from_slice(&STANDALONE_BASE_PROFILE.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes()); // layout 0
+        p.extend_from_slice(&0u16.to_le_bytes()); // const 0
+        // P1 delta from P0 replacing layout 0 with layout 1
+        p.extend_from_slice(&0u16.to_le_bytes()); // base P0
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes()); // layout 1 (36 B)
+        // 5. Major branches: extra_major -> P1.
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&extra_major.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        // 6. Overrides.
+        if let Some(id) = ov_id {
+            p.extend_from_slice(&1u16.to_le_bytes());
+            p.extend_from_slice(&id.to_le_bytes());
+            p.extend_from_slice(&1u16.to_le_bytes());
+        } else {
+            p.extend_from_slice(&0u16.to_le_bytes());
+        }
+        p
+    }
+
+    #[test]
+    fn crc32_ieee_matches_standard_check_value() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32_ieee(b""), 0x0000_0000);
+    }
+
+    #[test]
+    fn external_profiles_extend_branches_and_overrides_and_reject_corruption() {
+        let payload = encode_minimal_valid_payload(630, Some("620.99.00"));
+        let blob = build_test_nvrmprof(&payload, 535);
+        let ext = ExternalProfiles::parse(&blob).unwrap();
+
+        // External major branch 630 resolves directly as Known (36 B CHANNEL_GROUP).
+        let c630 = Compat::for_version_with_external("630.12.01", Some(&ext)).unwrap();
+        assert!(!c630.is_provisional());
+        assert_eq!(
+            c630.layout_size("NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS")
+                .unwrap(),
+            36
+        );
+        assert_eq!(c630.constant("NV_IOCTL_MAGIC"), Some(0x46));
+
+        // External override beats compiled-in 620 branch (36 B vs compiled-in 32 B).
+        let c_ov = Compat::for_version_with_external("620.99.00", Some(&ext)).unwrap();
+        assert!(!c_ov.is_provisional());
+        assert_eq!(
+            c_ov.layout_size("NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS")
+                .unwrap(),
+            36
+        );
+        let c_normal = Compat::for_version_with_external("620.85.02", Some(&ext)).unwrap();
+        assert_eq!(
+            c_normal
+                .layout_size("NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS")
+                .unwrap(),
+            32
+        );
+
+        // Unmapped gap between 621 and 630 refuses loudly.
+        assert!(Compat::for_version_with_external("625.00.01", Some(&ext)).is_err());
+
+        // Newer than external max (635 > 630) starts provisionally from external 630.
+        Compat::clear_verified_cache_for_test();
+        let c635 = Compat::for_version_with_external("635.01.01", Some(&ext)).unwrap();
+        assert!(c635.is_provisional());
+        assert_eq!(c635.provisional_base_major(), Some(630));
+        assert_eq!(
+            c635.layout_size("NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS")
+                .unwrap(),
+            36
+        );
+
+        // Corruption rejection matrix.
+        assert!(ExternalProfiles::parse(&blob[..10]).is_err());
+        let mut bad_magic = blob.clone();
+        bad_magic[0] = b'X';
+        assert!(ExternalProfiles::parse(&bad_magic).is_err());
+
+        let mut bad_ver = blob.clone();
+        bad_ver[8..10].copy_from_slice(&2u16.to_le_bytes());
+        assert!(ExternalProfiles::parse(&bad_ver).is_err());
+
+        let mut bad_flags = blob.clone();
+        bad_flags[10..12].copy_from_slice(&1u16.to_le_bytes());
+        assert!(ExternalProfiles::parse(&bad_flags).is_err());
+
+        let mut bad_crc = blob.clone();
+        *bad_crc.last_mut().unwrap() ^= 0xff;
+        assert!(ExternalProfiles::parse(&bad_crc).is_err());
+
+        let mut trailing = payload.clone();
+        trailing.push(0);
+        assert!(ExternalProfiles::parse(&build_test_nvrmprof(&trailing, 535)).is_err());
+
+        assert!(ExternalProfiles::parse(&build_test_nvrmprof(&payload, 470)).is_err());
+        assert!(
+            ExternalProfiles::parse(&build_test_nvrmprof(&payload[..payload.len() - 1], 535))
+                .is_err()
+        );
+
+        // Out-of-bounds field offset + len > struct size.
+        let mut bad_field = Vec::new();
+        bad_field.extend_from_slice(&2u16.to_le_bytes()); // 2 strings
+        bad_field.push(1);
+        bad_field.push(b'S');
+        bad_field.push(1);
+        bad_field.push(b'f');
+        bad_field.extend_from_slice(&1u16.to_le_bytes()); // 1 layout
+        bad_field.extend_from_slice(&0u16.to_le_bytes()); // name "S"
+        bad_field.extend_from_slice(&8u32.to_le_bytes()); // size 8
+        bad_field.extend_from_slice(&1u16.to_le_bytes()); // 1 field
+        bad_field.extend_from_slice(&1u16.to_le_bytes()); // "f"
+        bad_field.extend_from_slice(&6u16.to_le_bytes()); // offset 6
+        bad_field.extend_from_slice(&4u16.to_le_bytes()); // len 4 -> 10 > 8!
+        assert!(ExternalProfiles::parse(&build_test_nvrmprof(&bad_field, 535)).is_err());
+
+        // Forward/cyclic base_profile index (base = 0 for profile 0).
+        let mut bad_cycle = Vec::new();
+        bad_cycle.extend_from_slice(&0u16.to_le_bytes()); // 0 strings
+        bad_cycle.extend_from_slice(&0u16.to_le_bytes()); // 0 layouts
+        bad_cycle.extend_from_slice(&0u16.to_le_bytes()); // 0 consts
+        bad_cycle.extend_from_slice(&1u16.to_le_bytes()); // 1 profile
+        bad_cycle.extend_from_slice(&0u16.to_le_bytes()); // base 0 >= index 0!
+        bad_cycle.extend_from_slice(&[0u8; 8]);
+        bad_cycle.extend_from_slice(&0u16.to_le_bytes()); // 0 branches
+        bad_cycle.extend_from_slice(&0u16.to_le_bytes()); // 0 overrides
+        assert!(ExternalProfiles::parse(&build_test_nvrmprof(&bad_cycle, 535)).is_err());
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns python3 tool to verify Python<->Rust binary round-trip"
+    )]
+    fn python_exported_profiles_round_trip_matches_every_compiled_release() {
+        let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/driver-profile.py");
+        let out = std::env::temp_dir().join(format!(
+            "nvrm_profiles_roundtrip_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let status = std::process::Command::new("python3")
+            .arg(&tool)
+            .arg("export-profiles")
+            .arg("--out")
+            .arg(&out)
+            .status()
+            .expect("python3 must run driver-profile.py export-profiles");
+        assert!(status.success(), "driver-profile.py export-profiles failed");
+
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(
+            bytes.len() <= 20480,
+            "exported profiles.bin is {} B (> 20 KiB budget)",
+            bytes.len()
+        );
+        let ext = ExternalProfiles::parse(&bytes).unwrap();
+        std::fs::remove_file(&out).unwrap();
+
+        for &(version, static_profile) in data::MEASURED_VERSIONS {
+            let resolved = Compat::for_version_with_external(version, Some(&ext)).unwrap();
+            assert!(!resolved.is_provisional(), "{version}");
+            let ProfileSource::Owned(owned) = &resolved.profile else {
+                panic!("{version} should resolve from external profile table");
+            };
+            assert_eq!(
+                owned.layouts.len(),
+                static_profile.layouts.len(),
+                "{version}"
+            );
+            for &(lname, static_layout) in static_profile.layouts {
+                let got = owned.layout(lname).unwrap_or_else(|| {
+                    panic!("{version}: external profile missing layout {lname}")
+                });
+                assert!(
+                    LayoutView::Owned(got).matches_static(static_layout),
+                    "{version}: layout {lname} mismatch"
+                );
+            }
+            assert_eq!(
+                owned.constants.len(),
+                static_profile.constants.len(),
+                "{version}"
+            );
+            for &(cname, cval) in static_profile.constants {
+                assert_eq!(
+                    owned.constant(cname),
+                    Some(cval),
+                    "{version}: constant {cname} mismatch"
+                );
+            }
         }
     }
 }

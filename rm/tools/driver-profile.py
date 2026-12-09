@@ -19,6 +19,10 @@ Subcommands:
   diff            Compare a tag's ABI profile against canonical or existing profiles.
   check-upstream  Check published NVIDIA/open-gpu-kernel-modules tags against
                   rm/src/compat_data.rs for any unprofiled releases.
+  export-profiles Export compact binary NVRMPROF v1 profile table (<= 20 KB)
+                  for runtime loading without rebuilding the driver.
+  verify-profiles Validate a binary NVRMPROF v1 profile file (header, CRC32,
+                  bounds, and optional equality against rm/src/compat_data.rs).
 """
 
 from __future__ import annotations
@@ -33,6 +37,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
@@ -45,6 +50,12 @@ PROVENANCE_PATH = RM_DIR / "tools" / "compat-provenance.json"
 CANONICAL_TAG = "615.71.09"
 MIN_SUPPORTED_MAJOR = 535
 DEFAULT_UPSTREAM_REPO = "https://github.com/NVIDIA/open-gpu-kernel-modules.git"
+EXTERNAL_MAGIC = b"NVRMPROF"
+EXTERNAL_FORMAT_VERSION = 1
+EXTERNAL_HEADER_FMT = "<8sHHIII"
+EXTERNAL_HEADER_LEN = struct.calcsize(EXTERNAL_HEADER_FMT)
+STANDALONE_BASE_PROFILE = 0xFFFF
+MAX_EXTERNAL_PROFILE_BYTES = 20480
 
 INCLUDE_DIRS = (
     "src/common/sdk/nvidia/inc",
@@ -1115,6 +1126,358 @@ def version_sort_key(tag: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
+def encode_external_profiles(
+    versions: dict[str, ProfileData],
+    min_major: int = MIN_SUPPORTED_MAJOR,
+    extra_branches: dict[int, ProfileData] | None = None,
+    extra_overrides: dict[str, ProfileData] | None = None,
+) -> bytes:
+    """Serialize profiles, major branches, and overrides into compact NVRMPROF v1 bytes."""
+    supported = {
+        tag: data for tag, data in versions.items() if major_of(tag) >= min_major
+    }
+    raw_profiles: list[ProfileData] = []
+    profile_ids: dict[tuple[tuple[tuple[str, LayoutTuple], ...], tuple[tuple[str, int], ...]], int] = {}
+    tags: list[tuple[str, int]] = []
+
+    def intern_profile(data: ProfileData) -> int:
+        shapes, consts = data
+        key = (tuple(sorted(shapes.items())), tuple(sorted(consts.items())))
+        if key not in profile_ids:
+            profile_ids[key] = len(raw_profiles)
+            raw_profiles.append((dict(sorted(shapes.items())), dict(sorted(consts.items()))))
+        return profile_ids[key]
+
+    for tag, data in sorted(supported.items(), key=lambda kv: version_sort_key(kv[0])):
+        tags.append((tag, intern_profile(data)))
+
+    major_branches, overrides, _ = build_branch_tables(tags)
+    branch_map = dict(major_branches)
+    override_map = dict(overrides)
+    if extra_branches:
+        for major, data in sorted(extra_branches.items()):
+            branch_map[major] = intern_profile(data)
+    if extra_overrides:
+        for ver, data in sorted(extra_overrides.items(), key=lambda kv: version_sort_key(kv[0])):
+            override_map[ver] = intern_profile(data)
+
+    # Keep only profiles referenced by at least one branch or override.
+    used_old = sorted(set(branch_map.values()) | set(override_map.values()))
+    remap = {old: new for new, old in enumerate(used_old)}
+    profiles = [raw_profiles[old] for old in used_old]
+    final_branches = [(m, remap[p]) for m, p in sorted(branch_map.items())]
+    final_overrides = [
+        (v, remap[p])
+        for v, p in sorted(override_map.items(), key=lambda kv: version_sort_key(kv[0]))
+    ]
+
+    # Build deduplicated string table, layout table, and constant pool.
+    strings: list[str] = []
+    str_ids: dict[str, int] = {}
+
+    def intern_str(s: str) -> int:
+        if s not in str_ids:
+            encoded = s.encode("utf-8")
+            if not encoded or len(encoded) > 255 or b"\x00" in encoded:
+                raise SystemExit(f"invalid string for NVRMPROF: {s!r}")
+            str_ids[s] = len(strings)
+            strings.append(s)
+        return str_ids[s]
+
+    layouts: list[tuple[str, int, tuple[tuple[str, int, int], ...]]] = []
+    layout_ids: dict[tuple[str, int, tuple[tuple[str, int, int], ...]], int] = {}
+
+    def intern_layout(name: str, shape: LayoutTuple) -> int:
+        size, fields = shape
+        key = (name, size, fields)
+        if key not in layout_ids:
+            intern_str(name)
+            for fname, _, _ in fields:
+                intern_str(fname)
+            layout_ids[key] = len(layouts)
+            layouts.append(key)
+        return layout_ids[key]
+
+    const_pool: list[tuple[str, int]] = []
+    const_ids: dict[tuple[str, int], int] = {}
+
+    def intern_const(name: str, val: int) -> int:
+        key = (name, val)
+        if key not in const_ids:
+            intern_str(name)
+            const_ids[key] = len(const_pool)
+            const_pool.append(key)
+        return const_ids[key]
+
+    profile_layout_maps: list[dict[str, int]] = []
+    profile_const_maps: list[dict[str, int]] = []
+    for shapes, consts in profiles:
+        lm = {name: intern_layout(name, shape) for name, shape in sorted(shapes.items())}
+        cm = {name: intern_const(name, val) for name, val in sorted(consts.items())}
+        profile_layout_maps.append(lm)
+        profile_const_maps.append(cm)
+    for ver, _ in final_overrides:
+        intern_str(ver)
+
+    buf = bytearray()
+    # 1. String table.
+    buf.extend(struct.pack("<H", len(strings)))
+    for s in strings:
+        raw = s.encode("utf-8")
+        buf.append(len(raw))
+        buf.extend(raw)
+
+    # 2. Layouts table.
+    buf.extend(struct.pack("<H", len(layouts)))
+    for name, size, fields in layouts:
+        buf.extend(struct.pack("<HIH", str_ids[name], size, len(fields)))
+        for fname, off, flen in fields:
+            buf.extend(struct.pack("<HHH", str_ids[fname], off, flen))
+
+    # 3. Constants pool.
+    buf.extend(struct.pack("<H", len(const_pool)))
+    for cname, cval in const_pool:
+        buf.extend(struct.pack("<HQ", str_ids[cname], cval))
+
+    # 4. Profiles table with greedy best earlier base profile for compact deltas.
+    buf.extend(struct.pack("<H", len(profiles)))
+    for i in range(len(profiles)):
+        lm = profile_layout_maps[i]
+        cm = profile_const_maps[i]
+        best_base = STANDALONE_BASE_PROFILE
+        best_rem_l: list[int] = []
+        best_add_l = [lm[k] for k in sorted(lm)]
+        best_rem_c: list[int] = []
+        best_add_c = [cm[k] for k in sorted(cm)]
+        best_cost = len(best_add_l) + len(best_add_c)
+
+        for prev in range(i):
+            plm = profile_layout_maps[prev]
+            pcm = profile_const_maps[prev]
+            rem_l = [str_ids[k] for k in sorted(plm) if k not in lm]
+            add_l = [lm[k] for k in sorted(lm) if plm.get(k) != lm[k]]
+            rem_c = [str_ids[k] for k in sorted(pcm) if k not in cm]
+            add_c = [cm[k] for k in sorted(cm) if pcm.get(k) != cm[k]]
+            cost = len(rem_l) + len(add_l) + len(rem_c) + len(add_c)
+            if cost < best_cost:
+                best_cost = cost
+                best_base = prev
+                best_rem_l, best_add_l = rem_l, add_l
+                best_rem_c, best_add_c = rem_c, add_c
+
+        buf.extend(
+            struct.pack(
+                "<HHHHH",
+                best_base,
+                len(best_rem_l),
+                len(best_add_l),
+                len(best_rem_c),
+                len(best_add_c),
+            )
+        )
+        for item in (*best_rem_l, *best_add_l, *best_rem_c, *best_add_c):
+            buf.extend(struct.pack("<H", item))
+
+    # 5. Major branches table.
+    buf.extend(struct.pack("<H", len(final_branches)))
+    for major, pid in final_branches:
+        buf.extend(struct.pack("<IH", major, pid))
+
+    # 6. Overrides table.
+    buf.extend(struct.pack("<H", len(final_overrides)))
+    for ver, pid in final_overrides:
+        buf.extend(struct.pack("<HH", str_ids[ver], pid))
+
+    payload = bytes(buf)
+    crc = zlib.crc32(payload) & 0xFFFFFFFF
+    header = struct.pack(
+        EXTERNAL_HEADER_FMT,
+        EXTERNAL_MAGIC,
+        EXTERNAL_FORMAT_VERSION,
+        0,
+        len(payload),
+        crc,
+        min_major,
+    )
+    return header + payload
+
+
+def decode_external_profiles(
+    blob: bytes,
+) -> tuple[int, dict[int, ProfileData], dict[str, ProfileData], int, int]:
+    """Parse and strictly validate a binary NVRMPROF v1 profile blob."""
+    if len(blob) < EXTERNAL_HEADER_LEN:
+        raise ValueError(f"file too small ({len(blob)} B < {EXTERNAL_HEADER_LEN} B header)")
+    magic, version, flags, payload_len, expected_crc, min_major = struct.unpack(
+        EXTERNAL_HEADER_FMT, blob[:EXTERNAL_HEADER_LEN]
+    )
+    if magic != EXTERNAL_MAGIC:
+        raise ValueError(f"invalid magic {magic!r}")
+    if version != EXTERNAL_FORMAT_VERSION:
+        raise ValueError(f"unsupported format version {version}")
+    if flags != 0:
+        raise ValueError(f"unsupported non-zero flags {flags:#x}")
+    if min_major < MIN_SUPPORTED_MAJOR:
+        raise ValueError(f"min_supported_major {min_major} < {MIN_SUPPORTED_MAJOR}")
+    payload = blob[EXTERNAL_HEADER_LEN:]
+    if len(payload) != payload_len:
+        raise ValueError(f"payload length {len(payload)} != header {payload_len}")
+    actual_crc = zlib.crc32(payload) & 0xFFFFFFFF
+    if actual_crc != expected_crc:
+        raise ValueError(f"CRC32 mismatch: header {expected_crc:#010x} != computed {actual_crc:#010x}")
+
+    pos = 0
+
+    def take(fmt: str) -> tuple[int, ...]:
+        nonlocal pos
+        sz = struct.calcsize(fmt)
+        if pos + sz > len(payload):
+            raise ValueError(f"truncated payload at offset {pos}")
+        vals = struct.unpack_from(fmt, payload, pos)
+        pos += sz
+        return vals
+
+    (string_count,) = take("<H")
+    strings: list[str] = []
+    for _ in range(string_count):
+        (slen,) = take("<B")
+        if slen == 0 or pos + slen > len(payload):
+            raise ValueError("invalid or truncated string entry")
+        raw = payload[pos : pos + slen]
+        pos += slen
+        if b"\x00" in raw:
+            raise ValueError("NUL byte in string table")
+        strings.append(raw.decode("utf-8"))
+
+    (layout_count,) = take("<H")
+    layouts: list[tuple[str, LayoutTuple]] = []
+    for _ in range(layout_count):
+        name_id, size, field_count = take("<HIH")
+        name = strings[name_id]
+        ff: list[tuple[str, int, int]] = []
+        for _ in range(field_count):
+            fid, off, flen = take("<HHH")
+            if off + flen > size:
+                raise ValueError(f"layout {name}.{strings[fid]} exceeds size {size}")
+            ff.append((strings[fid], off, flen))
+        layouts.append((name, (size, tuple(ff))))
+
+    (const_count,) = take("<H")
+    const_pool: list[tuple[str, int]] = []
+    for _ in range(const_count):
+        cid, val = take("<HQ")
+        const_pool.append((strings[cid], val))
+
+    (profile_count,) = take("<H")
+    if profile_count == 0:
+        raise ValueError("profile_count must be >= 1")
+    profiles: list[ProfileData] = []
+    for i in range(profile_count):
+        base, rem_l, add_l, rem_c, add_c = take("<HHHHH")
+        if base == STANDALONE_BASE_PROFILE:
+            if rem_l or rem_c:
+                raise ValueError(f"standalone profile {i} has removals")
+            shapes: dict[str, LayoutTuple] = {}
+            consts: dict[str, int] = {}
+        else:
+            if base >= i:
+                raise ValueError(f"profile {i} base {base} >= {i}")
+            shapes = dict(profiles[base][0])
+            consts = dict(profiles[base][1])
+        for _ in range(rem_l):
+            (sid,) = take("<H")
+            shapes.pop(strings[sid], None)
+        for _ in range(add_l):
+            (lid,) = take("<H")
+            lname, lshape = layouts[lid]
+            shapes[lname] = lshape
+        for _ in range(rem_c):
+            (sid,) = take("<H")
+            consts.pop(strings[sid], None)
+        for _ in range(add_c):
+            (cid,) = take("<H")
+            cname, cval = const_pool[cid]
+            consts[cname] = cval
+        profiles.append((shapes, consts))
+
+    (branch_count,) = take("<H")
+    branches: dict[int, ProfileData] = {}
+    prev_major = -1
+    for _ in range(branch_count):
+        major, pid = take("<IH")
+        if major < min_major or major <= prev_major:
+            raise ValueError(f"invalid or unsorted major branch {major}")
+        prev_major = major
+        branches[major] = profiles[pid]
+
+    (override_count,) = take("<H")
+    overrides: dict[str, ProfileData] = {}
+    for _ in range(override_count):
+        vid, pid = take("<HH")
+        ver = strings[vid]
+        if ver in overrides:
+            raise ValueError(f"duplicate override {ver}")
+        overrides[ver] = profiles[pid]
+
+    if pos != len(payload):
+        raise ValueError(f"{len(payload) - pos} trailing byte(s) after final table")
+    return min_major, branches, overrides, profile_count, actual_crc
+
+
+def cmd_export_profiles(args: argparse.Namespace) -> int:
+    versions, _, _ = parse_compat_data()
+    blob = encode_external_profiles(versions, min_major=args.min_major)
+    if args.max_size is not None and len(blob) > args.max_size:
+        raise SystemExit(
+            f"exported profile blob is {len(blob)} B, exceeding --max-size {args.max_size} B"
+        )
+    min_major, branches, overrides, profile_count, crc = decode_external_profiles(blob)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_bytes(blob)
+    print(
+        f"Wrote {args.out} ({len(blob)} B, CRC32 {crc:#010x}, min_major={min_major}, "
+        f"{profile_count} profiles, {len(branches)} major branches, {len(overrides)} overrides)"
+    )
+    return 0
+
+
+def cmd_verify_profiles(args: argparse.Namespace) -> int:
+    blob = args.path.read_bytes()
+    try:
+        min_major, branches, overrides, profile_count, crc = decode_external_profiles(blob)
+    except (ValueError, IndexError, UnicodeDecodeError) as err:
+        raise SystemExit(f"INVALID {args.path}: {err}") from err
+
+    if args.against_compat:
+        versions, _, _ = parse_compat_data()
+        expected_tags = [
+            (t, i)
+            for i, (t, _) in enumerate(
+                sorted(
+                    (
+                        (t, v)
+                        for t, v in versions.items()
+                        if major_of(t) >= min_major
+                    ),
+                    key=lambda kv: version_sort_key(kv[0]),
+                )
+            )
+        ]
+        for tag, _ in expected_tags:
+            expected = versions[tag]
+            actual = overrides.get(tag) or branches.get(major_of(tag))
+            if actual != expected:
+                raise SystemExit(
+                    f"MISMATCH in {args.path} for release {tag}: decoded profile differs from compat_data.rs"
+                )
+
+    print(
+        f"OK: {args.path} ({len(blob)} B, CRC32 {crc:#010x}, min_major={min_major}, "
+        f"{profile_count} profiles, {len(branches)} major branches, {len(overrides)} overrides)"
+    )
+    return 0
+
+
 def cmd_check_upstream(args: argparse.Namespace) -> int:
     existing_versions, _, _ = parse_compat_data()
     raw = subprocess.check_output(
@@ -1213,6 +1576,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="exit non-zero when unprofiled upstream tags exist",
     )
     p_up.set_defaults(func=cmd_check_upstream)
+
+    p_exp = sub.add_parser(
+        "export-profiles",
+        help="export compact binary NVRMPROF v1 profile table for runtime loading",
+    )
+    p_exp.add_argument("--out", type=Path, required=True, help="output .bin file path")
+    p_exp.add_argument(
+        "--min-major",
+        type=int,
+        default=MIN_SUPPORTED_MAJOR,
+        help=f"minimum major branch to export (default: {MIN_SUPPORTED_MAJOR})",
+    )
+    p_exp.add_argument(
+        "--max-size",
+        type=int,
+        default=MAX_EXTERNAL_PROFILE_BYTES,
+        help=f"fail if output exceeds this byte budget (default: {MAX_EXTERNAL_PROFILE_BYTES})",
+    )
+    p_exp.set_defaults(func=cmd_export_profiles)
+
+    p_ver = sub.add_parser(
+        "verify-profiles",
+        help="validate a binary NVRMPROF v1 profile file (magic, CRC32, bounds)",
+    )
+    p_ver.add_argument("path", type=Path, help="path to profiles.bin")
+    p_ver.add_argument(
+        "--against-compat",
+        action="store_true",
+        help="verify every release in compat_data.rs resolves identically",
+    )
+    p_ver.set_defaults(func=cmd_verify_profiles)
 
     return parser
 
