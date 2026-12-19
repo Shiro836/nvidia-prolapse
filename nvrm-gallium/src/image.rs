@@ -111,7 +111,9 @@ fn image_tic(screen: &NvrmScreen, iv: &pipe_image_view) -> [u32; 8] {
         min_lod_clamp: 0.0,
     };
 
-    if target == PIPE_TEXTURE_3D && tex_u.is_2d_view_of_3d {
+    if target == PIPE_TEXTURE_3D
+        && (tex_u.single_layer_view || (tex_u.is_2d_view_of_3d && first == last))
+    {
         assert_eq!(first, last);
         let mut offset_b = 0u64;
         // SAFETY: `image` is a 3D NIL image created with `NIL_IMAGE_USAGE_2D_VIEW_BIT`.

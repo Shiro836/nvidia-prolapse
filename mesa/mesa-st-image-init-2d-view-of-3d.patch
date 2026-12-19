@@ -1,0 +1,27 @@
+From: Shiro836 <noreply>
+Subject: [PATCH] st/mesa: initialize pipe_image_view::u.tex.is_2d_view_of_3d in st_convert_image
+
+st_bind_images() allocates `struct pipe_image_view images[MAX_IMAGE_UNIFORMS]`
+uninitialized on the stack and calls st_convert_image() per active unit.
+st_convert_image() only assigned `img->u.tex.is_2d_view_of_3d = true` for
+non-layered 3D textures and left the field uninitialized otherwise. Under
+glthread (where worker stack bytes are commonly non-zero), layered 3D shader
+images received garbage in `is_2d_view_of_3d`, tripping drivers that inspect
+the flag to distinguish 2D-slice views of 3D textures.
+
+---
+ src/mesa/state_tracker/st_atom_image.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/mesa/state_tracker/st_atom_image.c b/src/mesa/state_tracker/st_atom_image.c
+index 1111111..2222222 100644
+--- a/src/mesa/state_tracker/st_atom_image.c
++++ b/src/mesa/state_tracker/st_atom_image.c
+@@ -105,6 +105,7 @@ st_convert_image(const struct st_context *st, const struct gl_image_unit *u,
+       img->resource = stObj->pt;
+       img->u.tex.level = u->Level + stObj->Attrib.MinLevel;
+       img->u.tex.single_layer_view = !u->Layered;
++      img->u.tex.is_2d_view_of_3d = false;
+       assert(img->u.tex.level <= img->resource->last_level);
+       if (stObj->pt->target == PIPE_TEXTURE_3D) {
+          if (u->Layered) {

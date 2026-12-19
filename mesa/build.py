@@ -396,7 +396,8 @@ GL_ANDROID_ARTIFACTS = (f"src/egl/libEGL{GL_ANDROID_SUFFIX}.so",
 # The GL tree's patch stack, in order: the NVK stack, gallium-nvrm.patch (meson/loader hookup), GL-only
 # Mesa core fixes (st/mesa, main/, glapi); android-egl-suffix.patch only changes Android library naming.
 GL_PATCHES = NVK_PATCHES + ("gallium-nvrm.patch", "mesa-oes-texture-stencil8.patch", "mesa-nv-polygon-mode.patch",
-                            "nak-panic-message.patch", "android-egl-suffix.patch", "mesa-glapi-narrow-args.patch")
+                            "nak-panic-message.patch", "android-egl-suffix.patch", "mesa-glapi-narrow-args.patch",
+                            "mesa-st-image-init-2d-view-of-3d.patch")
 # Everything the preparation applies or copies: a change to any of them invalidates the stamp.
 GL_PREP_INPUTS = [HERE / n for n in GL_PATCHES + RM_HEADERS + ("gallium-nvrm",)]
 
