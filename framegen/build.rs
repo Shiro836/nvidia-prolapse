@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: MIT
+//! Compiles vendored MIT/BSD compute shaders to Vulkan 1.1 SPIR-V via `glslangValidator` +
+//! `spirv-val`, emits `OUT_DIR/shaders.rs`, and configures `libnv_framegen.so` cdylib linker flags.
+
+use std::{
+    env,
+    fmt::Write as _,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const SPIRV_MAGIC: u32 = 0x0723_0203;
+
+fn compile_shader(
+    glslang: &str,
+    spirv_val: &str,
+    src: &Path,
+    out_spv: &Path,
+    extra_args: &[&str],
+) -> Vec<u32> {
+    let mut cmd = Command::new(glslang);
+    cmd.args(["-V", "--target-env", "vulkan1.1", "-S", "comp"]);
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
+    cmd.arg("-o").arg(out_spv).arg(src);
+    let status = cmd.status().expect("run glslangValidator");
+    assert!(
+        status.success(),
+        "glslangValidator failed on {}",
+        src.display()
+    );
+
+    let val_status = Command::new(spirv_val)
+        .args(["--target-env", "vulkan1.1"])
+        .arg(out_spv)
+        .status()
+        .expect("run spirv-val");
+    assert!(
+        val_status.success(),
+        "spirv-val failed on {}",
+        out_spv.display()
+    );
+
+    let bytes = fs::read(out_spv).expect("read compiled SPIR-V");
+    assert!(
+        bytes.len().is_multiple_of(4) && bytes.len() >= 20,
+        "invalid SPIR-V size {} for {}",
+        bytes.len(),
+        src.display()
+    );
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    assert_eq!(rem, []);
+    let words: Vec<u32> = chunks.iter().map(|&c| u32::from_le_bytes(c)).collect();
+    assert_eq!(
+        words[0],
+        SPIRV_MAGIC,
+        "bad SPIR-V magic in {}",
+        out_spv.display()
+    );
+    words
+}
+
+fn emit_watch_tree(dir: &Path) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                emit_watch_tree(&p);
+            } else {
+                println!("cargo:rerun-if-changed={}", p.display());
+            }
+        }
+    }
+}
+
+fn write_u32_array(out: &mut String, name: &str, words: &[u32]) {
+    writeln!(out, "/// Compiled Vulkan 1.1 SPIR-V words for `{name}`.")
+        .expect("writing to String cannot fail");
+    writeln!(out, "pub const {name}: &[u32] = &[").expect("writing to String cannot fail");
+    for chunk in words.chunks(8) {
+        out.push_str("    ");
+        for w in chunk {
+            write!(out, "0x{:04x}_{:04x}, ", w >> 16, w & 0xffff)
+                .expect("writing to String cannot fail");
+        }
+        out.push('\n');
+    }
+    out.push_str("];\n");
+}
+
+fn main() {
+    let manifest_dir =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    let shaders_dir = manifest_dir.join("shaders");
+    let ffx_dir = shaders_dir.join("ffx");
+    let openfg_dir = shaders_dir.join("openfg");
+    let sgsr1_dir = shaders_dir.join("sgsr1");
+
+    emit_watch_tree(&shaders_dir);
+    let version_script = manifest_dir.join("libnv_framegen.ver");
+    println!("cargo:rerun-if-changed={}", version_script.display());
+
+    // Linker flags apply only to the cdylib target (`libnv_framegen.so`).
+    println!("cargo:rustc-cdylib-link-arg=-Wl,-soname,libnv_framegen.so");
+    println!("cargo:rustc-cdylib-link-arg=-Wl,-z,defs");
+    println!("cargo:rustc-cdylib-link-arg=-Wl,-z,nodelete");
+    println!(
+        "cargo:rustc-cdylib-link-arg=-Wl,--version-script={}",
+        version_script.display()
+    );
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+        println!("cargo:rustc-link-lib=log");
+    }
+
+    let glslang = env::var("GLSLANG_VALIDATOR").unwrap_or_else(|_| "glslangValidator".to_owned());
+    let spirv_val = env::var("SPIRV_VAL").unwrap_or_else(|_| "spirv-val".to_owned());
+
+    let ffx_inc = format!("-I{}", ffx_dir.display());
+    let openfg_inc = format!("-I{}", openfg_dir.display());
+
+    let ffx_passes: [(&str, &str); 7] = [
+        (
+            "FFX_PREPARE_LUMA",
+            "passes/ffx_opticalflow_prepare_luma_pass.glsl",
+        ),
+        (
+            "FFX_LUMINANCE_PYRAMID",
+            "passes/ffx_opticalflow_compute_luminance_pyramid_pass.glsl",
+        ),
+        (
+            "FFX_SEARCH",
+            "passes/ffx_opticalflow_compute_optical_flow_advanced_pass_v5.glsl",
+        ),
+        (
+            "FFX_FILTER",
+            "passes/ffx_opticalflow_filter_optical_flow_pass_v5.glsl",
+        ),
+        (
+            "FFX_SCALE",
+            "passes/ffx_opticalflow_scale_optical_flow_advanced_pass_v5.glsl",
+        ),
+        (
+            "FFX_SCD_HISTOGRAM",
+            "passes/ffx_opticalflow_generate_scd_histogram_pass.glsl",
+        ),
+        (
+            "FFX_SCD_DIVERGENCE",
+            "passes/ffx_opticalflow_compute_scd_divergence_pass.glsl",
+        ),
+    ];
+
+    let mut generated = String::with_capacity(256 * 1024);
+    generated.push_str("// Generated by framegen/build.rs; do not edit.\n");
+
+    let ffx_flags = [
+        "-DFFX_GPU=1",
+        "-DFFX_GLSL=1",
+        "-DFFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0",
+        ffx_inc.as_str(),
+    ];
+    for (const_name, rel) in ffx_passes {
+        let src = ffx_dir.join(rel);
+        let spv = out_dir.join(format!("{const_name}.spv"));
+        let words = compile_shader(&glslang, &spirv_val, &src, &spv, &ffx_flags);
+        write_u32_array(&mut generated, const_name, &words);
+    }
+
+    let openfg_passes: [(&str, &str); 6] = [
+        ("OPENFG_COLOR_HALF", "ffx_color_half.comp"),
+        ("OPENFG_CUT_SCORE", "ffx_cut_score.comp"),
+        ("OPENFG_FLOW_DENSE", "ffx_flow_dense.comp"),
+        ("OPENFG_UI_MASK", "ui_mask.comp"),
+        ("OPENFG_UI_MASK_DILATE", "ui_mask_dilate.comp"),
+        ("OPENFG_INTERPOLATE", "interpolate.comp"),
+    ];
+    let openfg_flags = [openfg_inc.as_str()];
+    for (const_name, rel) in openfg_passes {
+        let src = openfg_dir.join(rel);
+        let spv = out_dir.join(format!("{const_name}.spv"));
+        let words = compile_shader(&glslang, &spirv_val, &src, &spv, &openfg_flags);
+        write_u32_array(&mut generated, const_name, &words);
+    }
+
+    let sgsr_words = compile_shader(
+        &glslang,
+        &spirv_val,
+        &sgsr1_dir.join("sgsr1.comp"),
+        &out_dir.join("SGSR1.spv"),
+        &[],
+    );
+    write_u32_array(&mut generated, "SGSR1", &sgsr_words);
+
+    let hud_words = compile_shader(
+        &glslang,
+        &spirv_val,
+        &shaders_dir.join("hud_overlay.comp"),
+        &out_dir.join("HUD_OVERLAY.spv"),
+        &[],
+    );
+    write_u32_array(&mut generated, "HUD_OVERLAY", &hud_words);
+
+    fs::write(out_dir.join("shaders.rs"), generated).expect("write generated shaders.rs");
+}

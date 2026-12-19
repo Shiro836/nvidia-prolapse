@@ -1,0 +1,15 @@
+{
+    global:
+        nv_fg_abi_version;
+        nv_fg_create;
+        nv_fg_destroy;
+        nv_fg_set_config;
+        nv_fg_show_toast;
+        nv_fg_register_output_ring;
+        nv_fg_evict_input;
+        nv_fg_reset_history;
+        nv_fg_process_frame;
+        nv_fg_get_stats;
+    local:
+        *;
+};

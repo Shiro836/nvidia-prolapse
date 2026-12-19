@@ -1,0 +1,37 @@
+#version 460
+// SPDX-License-Identifier: MIT
+// Alpha-blends a pre-rasterized translucent HUD/toast pill onto the target image.
+// Dispatched only over the pill's pixel rectangle when HUD or toast is active.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D uOverlay;
+layout(set = 0, binding = 1, rgba8) uniform image2D uTarget;
+
+layout(push_constant) uniform PC {
+    int dst_x;
+    int dst_y;
+    int width;
+    int height;
+    int target_width;
+    int target_height;
+} pc;
+
+void main() {
+    ivec2 local = ivec2(gl_GlobalInvocationID.xy);
+    if (local.x >= pc.width || local.y >= pc.height) {
+        return;
+    }
+    ivec2 dst = ivec2(pc.dst_x + local.x, pc.dst_y + local.y);
+    if (dst.x < 0 || dst.y < 0 || dst.x >= pc.target_width || dst.y >= pc.target_height) {
+        return;
+    }
+
+    vec4 src = imageLoad(uOverlay, local);
+    if (src.a <= 0.001) {
+        return;
+    }
+    vec4 bg = imageLoad(uTarget, dst);
+    vec3 blended = mix(bg.rgb, src.rgb, src.a);
+    imageStore(uTarget, dst, vec4(blended, 1.0));
+}

@@ -1,0 +1,16 @@
+[package]
+name = "framegen-logic"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure-Rust pacing state machine, FFX dispatch planner, IPC wire codec, and HUD/toast rasterizer"
+
+[dependencies]
+nv-rm-core = { path = "../rm-core" }
+thiserror.workspace = true
+zerocopy.workspace = true
+
+[lints]
+workspace = true

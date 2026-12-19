@@ -42,6 +42,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
+name = "framegen"
+version = "0.1.0"
+dependencies = [
+ "framegen-logic",
+ "framegen-sys",
+ "libc",
+ "log",
+ "nv-ffi",
+ "nv-rm-core",
+ "thiserror",
+ "zerocopy",
+]
+
+[[package]]
+name = "framegen-logic"
+version = "0.1.0"
+dependencies = [
+ "nv-rm-core",
+ "thiserror",
+ "zerocopy",
+]
+
+[[package]]
+name = "framegen-sys"
+version = "0.1.0"
+
+[[package]]
 name = "gralloc"
 version = "0.1.0"
 dependencies = [
@@ -212,6 +239,19 @@ dependencies = [
 [[package]]
 name = "nvkmd-sys"
 version = "0.1.0"
+
+[[package]]
+name = "nvpresent-daemon"
+version = "0.1.0"
+dependencies = [
+ "framegen",
+ "framegen-logic",
+ "framegen-sys",
+ "libc",
+ "nv-rm-core",
+ "thiserror",
+ "zerocopy",
+]
 
 [[package]]
 name = "nvrm-gallium"

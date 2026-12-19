@@ -88,4 +88,7 @@ NV_VIDEO_LIB_DIR=$REPO/build/nv-rm-rust/x86_64-linux-android/release media/vndk/
 
 say "standalone NAK bridge (host + x86_64)"
 "$PY" mesa/compiler/build.py --target both --download-deps -j "$JOBS"
+
+say "in-window framegen library (host, x86_64, i686) + host nvpresent-daemon"
+"$PY" framegen/build.py --target all
 echo "build: done"
