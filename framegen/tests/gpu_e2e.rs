@@ -1340,6 +1340,101 @@ fn test_b_smooth_motion_windowless_ipc_e2e() {
     }
 }
 
+#[test]
+#[ignore = "requires host NVIDIA GPU; run via tools/gpu-run"]
+fn test_c_staging_fallback_bgra_sgsr1_and_hud() {
+    let tvk = TestVk::new();
+    let in_w = 256u32;
+    let in_h = 256u32;
+    let out_w = 512u32;
+    let out_h = 512u32;
+
+    // Input is ABGR8888 (R8G8B8A8_UNORM); output ring is ARGB8888 (B8G8R8A8_UNORM), which
+    // exercises the private OPTIMAL staging image + RGBA->BGRA blit fallback path.
+    let input = tvk.create_dmabuf(900, in_w, in_h, vk::FRAMEGEN_SYS_DRM_FORMAT_ABGR8888);
+    let ring: Vec<ExportedDmabuf> = (0..6)
+        .map(|i| tvk.create_dmabuf(910 + i, out_w, out_h, vk::FRAMEGEN_SYS_DRM_FORMAT_ARGB8888))
+        .collect();
+    let ring_descs: Vec<vk::nv_fg_dmabuf_t> = ring.iter().map(ExportedDmabuf::desc).collect();
+
+    // Solid color (R=220, G=120, B=40, A=255) so channel swizzle is unmistakable.
+    let mut solid_rgba = vec![0u8; usize_from_u32(in_w) * usize_from_u32(in_h) * 4];
+    for px in solid_rgba.as_chunks_mut::<4>().0 {
+        *px = [220, 120, 40, 255];
+    }
+    tvk.upload_rgba(&input, &solid_rgba);
+
+    let cfg = vk::nv_fg_config_t {
+        mode: vk::NV_FG_MODE_OFF,
+        upscale: vk::NV_FG_UPSCALE_SGSR1,
+        hud: vk::NV_FG_HUD_COMPACT,
+        sharpness: 2.0,
+        display_hz: 120.0,
+        auto_bypass_pct: 95,
+    };
+    // SAFETY: valid config struct.
+    let ctx = unsafe { nv_fg_create(&raw const cfg) };
+    assert!(!ctx.is_null());
+    // SAFETY: valid ctx and ring descriptors.
+    let rc =
+        unsafe { nv_fg_register_output_ring(ctx, ring_descs.as_ptr(), ring_descs.len() as u32) };
+    assert_eq!(rc, 0);
+    // SAFETY: valid ctx and NUL-terminated toast text.
+    let toast_rc = unsafe { nv_fg_show_toast(ctx, c"Staging Fallback BGRA".as_ptr(), 2500) };
+    assert_eq!(toast_rc, 0);
+
+    let in_desc = input.desc();
+    let mut res = zero_result();
+    // SAFETY: valid pointers.
+    let rc =
+        unsafe { nv_fg_process_frame(ctx, &raw const in_desc, -1, 1_000_000_000, 0, &raw mut res) };
+    assert_eq!(rc, 0);
+    assert_eq!(res.action, vk::NV_FG_ACTION_PROCESSED_ONLY);
+    wait_and_close_fence(res.real_fence);
+
+    // Download raw BGRA bytes from the ARGB8888 output ring slot.
+    let out_bgra = tvk.download_rgba(&ring[usize_from_u32(res.real_slot)]);
+    // Center pixel away from HUD pill must preserve exact BGRA byte order (B=40, G=120, R=220).
+    let center =
+        (usize_from_u32(out_h / 2) * usize_from_u32(out_w) + usize_from_u32(out_w / 2)) * 4;
+    let (b, g, r) = (out_bgra[center], out_bgra[center + 1], out_bgra[center + 2]);
+    println!(
+        "Test C [Staging Fallback BGRA]: center pixel B={b} G={g} R={r} (expected 40,120,220)"
+    );
+    assert!((i32::from(b) - 40).abs() <= 2, "blue channel mismatch: {b}");
+    assert!(
+        (i32::from(g) - 120).abs() <= 2,
+        "green channel mismatch: {g}"
+    );
+    assert!((i32::from(r) - 220).abs() <= 2, "red channel mismatch: {r}");
+
+    // Top-right HUD pill region must differ from solid background.
+    let mut solid_bgra_ref = vec![0u8; usize_from_u32(out_w) * usize_from_u32(out_h) * 4];
+    for px in solid_bgra_ref.as_chunks_mut::<4>().0 {
+        *px = [40, 120, 220, 255];
+    }
+    let hud_diff = region_mae(
+        &out_bgra,
+        &solid_bgra_ref,
+        out_w,
+        out_w - 240,
+        44,
+        out_w - 24,
+        80,
+    );
+    assert!(
+        hud_diff > 5.0,
+        "HUD pill must be visible in BGRA staging fallback (diff={hud_diff:.2})"
+    );
+
+    // SAFETY: destroying context before freeing dma-bufs.
+    unsafe { nv_fg_destroy(ctx) };
+    tvk.destroy_dmabuf(input);
+    for d in ring {
+        tvk.destroy_dmabuf(d);
+    }
+}
+
 fn zero_result() -> vk::nv_fg_frame_result_t {
     vk::nv_fg_frame_result_t {
         status: -1,

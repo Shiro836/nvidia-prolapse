@@ -85,6 +85,27 @@ pub(crate) unsafe fn load_instance_fn<T: Copy>(
     Ok(unsafe { ptr_to_fn::<T>(raw_ptr) })
 }
 
+/// Resolve an optional instance-level Vulkan command pointer (returns `None` if unavailable).
+///
+/// # Safety
+/// `T` must be the exact `PFN_vk*` type declared for `name` in `<vulkan/vulkan_core.h>`.
+pub(crate) unsafe fn try_load_instance_fn<T: Copy>(
+    gipa: vk::PFN_vkGetInstanceProcAddr,
+    instance: vk::VkInstance,
+    name: &'static CStr,
+) -> Option<T> {
+    let gipa_fn = gipa?;
+    // SAFETY: `gipa_fn` is a valid `vkGetInstanceProcAddr`, `name` is NUL-terminated.
+    let func = unsafe { gipa_fn(instance, name.as_ptr()) }?;
+    #[expect(
+        clippy::as_conversions,
+        reason = "PFN_vkVoidFunction (unsafe extern C fn()) -> *const c_void for ptr_to_fn"
+    )]
+    let raw_ptr = func as *const c_void;
+    // SAFETY: caller guarantees `T` matches `name`'s exact Vulkan signature.
+    Some(unsafe { ptr_to_fn::<T>(raw_ptr) })
+}
+
 /// Resolve a device-level Vulkan command pointer (returns `None` if unavailable).
 ///
 /// # Safety
@@ -126,6 +147,8 @@ pub(crate) struct InstanceFns {
     pub(crate) destroy_instance: vk::PFN_vkDestroyInstance,
     pub(crate) enumerate_physical_devices: vk::PFN_vkEnumeratePhysicalDevices,
     pub(crate) get_physical_device_properties: vk::PFN_vkGetPhysicalDeviceProperties,
+    pub(crate) get_physical_device_properties2: vk::PFN_vkGetPhysicalDeviceProperties2,
+    pub(crate) get_physical_device_features: vk::PFN_vkGetPhysicalDeviceFeatures,
     pub(crate) enumerate_device_extension_properties: vk::PFN_vkEnumerateDeviceExtensionProperties,
     pub(crate) get_physical_device_queue_family_properties:
         vk::PFN_vkGetPhysicalDeviceQueueFamilyProperties,
@@ -160,6 +183,13 @@ impl InstanceFns {
         // SAFETY: matches `PFN_vkGetPhysicalDeviceProperties`.
         let get_physical_device_properties =
             unsafe { load_instance_fn(gipa, instance, c"vkGetPhysicalDeviceProperties") }?;
+        // SAFETY: matches `PFN_vkGetPhysicalDeviceProperties2` when present (Vulkan 1.1+).
+        let get_physical_device_properties2 =
+            unsafe { try_load_instance_fn(gipa, instance, c"vkGetPhysicalDeviceProperties2") }
+                .flatten();
+        // SAFETY: matches `PFN_vkGetPhysicalDeviceFeatures`.
+        let get_physical_device_features =
+            unsafe { load_instance_fn(gipa, instance, c"vkGetPhysicalDeviceFeatures") }?;
         // SAFETY: matches `PFN_vkEnumerateDeviceExtensionProperties`.
         let enumerate_device_extension_properties =
             unsafe { load_instance_fn(gipa, instance, c"vkEnumerateDeviceExtensionProperties") }?;
@@ -180,6 +210,8 @@ impl InstanceFns {
             destroy_instance,
             enumerate_physical_devices,
             get_physical_device_properties,
+            get_physical_device_properties2,
+            get_physical_device_features,
             enumerate_device_extension_properties,
             get_physical_device_queue_family_properties,
             get_physical_device_memory_properties,

@@ -19,6 +19,10 @@ pub const STALL_CUTOFF_NS: u64 = 500_000_000;
 pub const HYSTERESIS_DWELL_NS: u64 = 1_000_000_000;
 /// Post-start grace period ignoring startup jitter spikes (200 ms).
 pub const JUST_STARTED_GRACE_NS: u64 = 200_000_000;
+/// Consecutive Smooth Motion submits with zero generated frames before `Auto` mode falls back
+/// to in-process FFX Optical Flow (older drivers shipping `libnvidia-present.so` without Smooth
+/// Motion generation support).
+pub const SM_NO_GEN_FALLBACK_THRESHOLD: u32 = 10;
 /// Default fallback frame interval when no EMA sample exists yet (60 FPS = 16.666 ms).
 const DEFAULT_INTERVAL_NS: u64 = 16_666_667;
 /// Minimum clamped EMA interval (1 ms -> 1000 FPS cap to avoid divide-by-zero).
@@ -287,6 +291,67 @@ impl PacingState {
         } else {
             DEFAULT_INTERVAL_NS
         }
+    }
+}
+
+/// Action returned by [`SmoothMotionHealth::observe`] after one Smooth Motion frame reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmHealthAction {
+    /// Keep using Smooth Motion normally.
+    Continue,
+    /// `Auto` mode hit the no-generation threshold and must fall back to FFX Optical Flow.
+    FallbackToOpticalFlow,
+    /// Explicit `SmoothMotion` mode hit the no-generation threshold for the first time (log error once).
+    LogExplicitNoGenError,
+}
+
+/// Tracks consecutive Smooth Motion submits that emitted zero generated frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SmoothMotionHealth {
+    consecutive_no_gen: u32,
+    explicit_error_logged: bool,
+}
+
+impl SmoothMotionHealth {
+    /// Construct a fresh health tracker.
+    pub const fn new() -> Self {
+        Self {
+            consecutive_no_gen: 0,
+            explicit_error_logged: false,
+        }
+    }
+
+    /// Clear consecutive no-generation count and explicit error latch.
+    pub const fn reset(&mut self) {
+        self.consecutive_no_gen = 0;
+        self.explicit_error_logged = false;
+    }
+
+    /// Current consecutive count of submits that returned `gen_count == 0`.
+    pub const fn consecutive_no_gen(&self) -> u32 {
+        self.consecutive_no_gen
+    }
+
+    /// Observe one Smooth Motion reply and determine whether to continue, fall back (`Auto`),
+    /// or log a one-shot error (explicit `SmoothMotion`).
+    pub const fn observe(&mut self, gen_count: u32, explicit_sm: bool) -> SmHealthAction {
+        if gen_count > 0 {
+            self.consecutive_no_gen = 0;
+            self.explicit_error_logged = false;
+            return SmHealthAction::Continue;
+        }
+        self.consecutive_no_gen = self.consecutive_no_gen.saturating_add(1);
+        if self.consecutive_no_gen >= SM_NO_GEN_FALLBACK_THRESHOLD {
+            if explicit_sm {
+                if !self.explicit_error_logged {
+                    self.explicit_error_logged = true;
+                    return SmHealthAction::LogExplicitNoGenError;
+                }
+            } else {
+                return SmHealthAction::FallbackToOpticalFlow;
+            }
+        }
+        SmHealthAction::Continue
     }
 }
 
@@ -604,5 +669,49 @@ mod tests {
         );
         assert_eq!(qual.flow_scale, 1);
         assert_eq!(qual.active_levels, 7);
+    }
+
+    #[test]
+    fn smooth_motion_health_falls_back_in_auto_after_threshold_and_resets() {
+        let mut h = SmoothMotionHealth::new();
+        for i in 1..SM_NO_GEN_FALLBACK_THRESHOLD {
+            assert_eq!(h.observe(0, false), SmHealthAction::Continue);
+            assert_eq!(h.consecutive_no_gen(), i);
+        }
+        // A generated frame clears the consecutive counter.
+        assert_eq!(h.observe(1, false), SmHealthAction::Continue);
+        assert_eq!(h.consecutive_no_gen(), 0);
+
+        // An explicit reset clears the counter before reaching threshold.
+        for _ in 0..(SM_NO_GEN_FALLBACK_THRESHOLD - 1) {
+            assert_eq!(h.observe(0, false), SmHealthAction::Continue);
+        }
+        h.reset();
+        assert_eq!(h.consecutive_no_gen(), 0);
+
+        // Ten consecutive zero-gen replies in Auto trigger fallback.
+        for _ in 0..(SM_NO_GEN_FALLBACK_THRESHOLD - 1) {
+            assert_eq!(h.observe(0, false), SmHealthAction::Continue);
+        }
+        assert_eq!(h.observe(0, false), SmHealthAction::FallbackToOpticalFlow);
+        assert_eq!(h.consecutive_no_gen(), SM_NO_GEN_FALLBACK_THRESHOLD);
+    }
+
+    #[test]
+    fn smooth_motion_health_logs_once_in_explicit_mode_without_fallback() {
+        let mut h = SmoothMotionHealth::new();
+        for _ in 0..(SM_NO_GEN_FALLBACK_THRESHOLD - 1) {
+            assert_eq!(h.observe(0, true), SmHealthAction::Continue);
+        }
+        assert_eq!(h.observe(0, true), SmHealthAction::LogExplicitNoGenError);
+        // Subsequent zero-gen frames do not spam errors or switch backends.
+        assert_eq!(h.observe(0, true), SmHealthAction::Continue);
+        assert_eq!(h.observe(0, true), SmHealthAction::Continue);
+        // After a real generated frame, a later stall logs once again.
+        assert_eq!(h.observe(1, true), SmHealthAction::Continue);
+        for _ in 0..(SM_NO_GEN_FALLBACK_THRESHOLD - 1) {
+            assert_eq!(h.observe(0, true), SmHealthAction::Continue);
+        }
+        assert_eq!(h.observe(0, true), SmHealthAction::LogExplicitNoGenError);
     }
 }

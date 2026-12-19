@@ -387,17 +387,23 @@ impl SmoothMotionEngine {
             "vkEnumeratePhysicalDevices",
         )?;
 
-        let mut phys = ptr::null_mut();
+        let mut chosen_phys = ptr::null_mut();
+        let mut best_rank: Option<u8> = None;
         for &d in &phys_list {
             // SAFETY: `VkPhysicalDeviceProperties` is a plain C struct.
             let mut props: vk::VkPhysicalDeviceProperties = unsafe { core::mem::zeroed() };
             // SAFETY: `d` is valid.
             unsafe { get_props.ok_or(SmError::Unavailable)?(d, &raw mut props) };
-            if props.vendorID == NVIDIA_VENDOR_ID {
-                phys = d;
-                break;
+            // SAFETY: `deviceName` is a NUL-terminated fixed-size C char buffer from Vulkan.
+            let name = unsafe { CStr::from_ptr(props.deviceName.as_ptr()) }.to_string_lossy();
+            if let Some(rank) = smooth_motion_gpu_rank(props.vendorID, props.deviceType, &name)
+                && best_rank.is_none_or(|cur| rank < cur)
+            {
+                chosen_phys = d;
+                best_rank = Some(rank);
             }
         }
+        let phys = chosen_phys;
         if phys.is_null() {
             return Err(SmError::Unavailable);
         }
@@ -2196,5 +2202,145 @@ fn record_copy_or_blit(
                 );
             }
         }
+    }
+}
+
+/// Case-insensitive ASCII substring search without allocating.
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Returns `true` when an NVIDIA `deviceName` identifies an Ada Lovelace or Blackwell GPU.
+fn is_ada_or_blackwell_name(name: &str) -> bool {
+    const TOKENS: [&str; 7] = [
+        "RTX 40",
+        "RTX 50",
+        "RTX PRO",
+        "Ada",
+        "Blackwell",
+        "L40",
+        "L4",
+    ];
+    TOKENS.iter().any(|tok| contains_ascii_ci(name, tok))
+}
+
+/// Preference rank for Smooth Motion physical-device selection (lower is better; `None` = non-NVIDIA).
+///
+/// Order: discrete Ada/Blackwell NVIDIA -> any Ada/Blackwell NVIDIA -> discrete NVIDIA -> any NVIDIA.
+fn smooth_motion_gpu_rank(
+    vendor_id: u32,
+    device_type: vk::VkPhysicalDeviceType,
+    device_name: &str,
+) -> Option<u8> {
+    if vendor_id != NVIDIA_VENDOR_ID {
+        return None;
+    }
+    let is_sm_gen = is_ada_or_blackwell_name(device_name);
+    let is_discrete = device_type == vk::VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    Some(match (is_sm_gen, is_discrete) {
+        (true, true) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pick(devs: &[(u32, vk::VkPhysicalDeviceType, &str)]) -> Option<usize> {
+        devs.iter()
+            .enumerate()
+            .filter_map(|(i, &(v, t, n))| smooth_motion_gpu_rank(v, t, n).map(|r| (i, r)))
+            .min_by_key(|&(_, r)| r)
+            .map(|(i, _)| i)
+    }
+
+    #[test]
+    fn prefers_ada_and_blackwell_nvidia_gpus_in_multi_gpu_systems() {
+        let dgpu = vk::VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        let igpu = vk::VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        let vgpu = vk::VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU;
+
+        // RTX 3060 + RTX 4090 -> picks RTX 4090.
+        assert_eq!(
+            pick(&[
+                (NVIDIA_VENDOR_ID, dgpu, "NVIDIA GeForce RTX 3060"),
+                (NVIDIA_VENDOR_ID, dgpu, "NVIDIA GeForce RTX 4090"),
+            ]),
+            Some(1)
+        );
+        // Intel iGPU + RTX 3080 + RTX 5090 -> picks RTX 5090.
+        assert_eq!(
+            pick(&[
+                (0x8086, igpu, "Intel(R) UHD Graphics"),
+                (NVIDIA_VENDOR_ID, dgpu, "NVIDIA GeForce RTX 3080"),
+                (NVIDIA_VENDOR_ID, dgpu, "NVIDIA GeForce RTX 5090"),
+            ]),
+            Some(2)
+        );
+        // Case-insensitive workstation/datacenter Ada & Blackwell tokens.
+        for name in [
+            "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+            "NVIDIA RTX 4000 ada Generation",
+            "NVIDIA L40S",
+            "NVIDIA l4",
+            "NVIDIA blackwell GPU",
+        ] {
+            assert!(
+                is_ada_or_blackwell_name(name),
+                "expected Ada/Blackwell match for {name}"
+            );
+            assert_eq!(
+                pick(&[
+                    (NVIDIA_VENDOR_ID, dgpu, "NVIDIA GeForce RTX 3090"),
+                    (NVIDIA_VENDOR_ID, dgpu, name),
+                ]),
+                Some(1)
+            );
+        }
+        // Non-Ada/Blackwell NVIDIA GPUs do not false-match.
+        for older in [
+            "NVIDIA GeForce GTX 1080 Ti",
+            "NVIDIA GeForce RTX 2080 Ti",
+            "NVIDIA GeForce RTX 3060 Ti",
+            "NVIDIA RTX A4000",
+            "Tesla T4",
+        ] {
+            assert!(
+                !is_ada_or_blackwell_name(older),
+                "unexpected Ada/Blackwell match for {older}"
+            );
+        }
+        // Falls back to discrete NVIDIA over virtual/integrated NVIDIA.
+        assert_eq!(
+            pick(&[
+                (NVIDIA_VENDOR_ID, vgpu, "NVIDIA Virtual GPU"),
+                (NVIDIA_VENDOR_ID, dgpu, "NVIDIA GeForce RTX 3060"),
+            ]),
+            Some(1)
+        );
+        // Falls back to any NVIDIA when no discrete NVIDIA is present.
+        assert_eq!(
+            pick(&[
+                (0x1002, dgpu, "AMD Radeon RX 7900 XTX"),
+                (NVIDIA_VENDOR_ID, igpu, "NVIDIA Tegra"),
+            ]),
+            Some(1)
+        );
+        // Non-NVIDIA systems return None.
+        assert_eq!(
+            pick(&[(0x8086, igpu, "Intel"), (0x1002, dgpu, "AMD")]),
+            None
+        );
     }
 }

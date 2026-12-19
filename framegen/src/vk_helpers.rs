@@ -41,6 +41,19 @@ pub(crate) enum VkError {
     /// No suitable Vulkan physical device or graphics+compute queue family was found.
     #[error("no suitable Vulkan GPU or compute queue found")]
     NoDevice,
+    /// Required Vulkan device feature is not supported by the physical device.
+    #[error("Vulkan device lacks required feature: {0}")]
+    MissingFeature(&'static str),
+    /// Physical device lacks compute subgroup quad/arithmetic operations required by FFX Optical Flow.
+    #[error(
+        "Vulkan device lacks compute subgroup quad/arithmetic support (stages=0x{supported_stages:x}, ops=0x{supported_operations:x})"
+    )]
+    UnsupportedSubgroups {
+        /// `VkPhysicalDeviceSubgroupProperties::supportedStages`.
+        supported_stages: u32,
+        /// `VkPhysicalDeviceSubgroupProperties::supportedOperations`.
+        supported_operations: u32,
+    },
     /// No matching Vulkan memory type index was available.
     #[error("no Vulkan memory type for bits=0x{bits:x} props=0x{props:x}")]
     NoMemoryType {
@@ -546,6 +559,113 @@ pub(crate) fn import_dmabuf_image(
     })
 }
 
+/// Usage flags for direct zero-copy compute writes into an imported output ring dma-buf.
+pub(crate) const DIRECT_OUTPUT_USAGE: u32 = vk::VK_IMAGE_USAGE_STORAGE_BIT
+    | vk::VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    | vk::VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+    | vk::VK_IMAGE_USAGE_SAMPLED_BIT;
+
+/// Fallback transfer-only usage flags when the ICD rejects `STORAGE_BIT` on external dma-bufs.
+pub(crate) const TRANSFER_ONLY_OUTPUT_USAGE: u32 =
+    vk::VK_IMAGE_USAGE_TRANSFER_DST_BIT | vk::VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+
+/// Result of attempting direct `STORAGE_BIT` import with fallback to transfer-only import.
+#[derive(Debug)]
+pub(crate) struct OutputImport<T, E> {
+    pub(crate) res: T,
+    pub(crate) direct_storage: bool,
+    pub(crate) fallback_err: Option<E>,
+}
+
+/// Try importing with [`DIRECT_OUTPUT_USAGE`] first when `allow_direct` is true; on failure,
+/// fall back to [`TRANSFER_ONLY_OUTPUT_USAGE`] and preserve the direct-path error for logging.
+pub(crate) fn try_direct_then_transfer<T, E>(
+    allow_direct: bool,
+    mut import_fn: impl FnMut(u32) -> Result<T, E>,
+) -> Result<OutputImport<T, E>, E> {
+    let mut fallback_err = None;
+    if allow_direct {
+        match import_fn(DIRECT_OUTPUT_USAGE) {
+            Ok(res) => {
+                return Ok(OutputImport {
+                    res,
+                    direct_storage: true,
+                    fallback_err: None,
+                });
+            }
+            Err(err) => {
+                fallback_err = Some(err);
+            }
+        }
+    }
+    let res = import_fn(TRANSFER_ONLY_OUTPUT_USAGE)?;
+    Ok(OutputImport {
+        res,
+        direct_storage: false,
+        fallback_err,
+    })
+}
+
+/// Import an output ring dma-buf slot: tries direct `STORAGE_BIT` + `VkImageView` for
+/// `R8G8B8A8_UNORM` (required by the `rgba8` SGSR 1 / HUD storage shaders), falling back to
+/// transfer-only import + private `OPTIMAL` staging image when the ICD rejects external storage.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors nv_fg_dmabuf_t fields plus Vulkan device handles"
+)]
+pub(crate) fn import_output_dmabuf(
+    dev: vk::VkDevice,
+    fns: &DeviceFns,
+    mem_props: &vk::VkPhysicalDeviceMemoryProperties,
+    has_drm_modifier: bool,
+    prime_fd: i32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    offset: u32,
+    drm_format: u32,
+    modifier: u64,
+) -> Result<OutputImport<ImageRes, VkError>, VkError> {
+    let vk_fmt = drm_to_vk_format(drm_format)?;
+    // SGSR 1 and HUD overlay compute shaders bind `layout(..., rgba8) image2D`, which matches
+    // `VK_FORMAT_R8G8B8A8_UNORM` without channel swizzle; `B8G8R8A8_UNORM` routes via `out_stage`.
+    let allow_direct = vk_fmt == vk::VK_FORMAT_R8G8B8A8_UNORM;
+    try_direct_then_transfer(allow_direct, |usage| {
+        let mut res = import_dmabuf_image(
+            dev,
+            fns,
+            mem_props,
+            has_drm_modifier,
+            prime_fd,
+            width,
+            height,
+            stride,
+            offset,
+            drm_format,
+            modifier,
+            usage,
+        )?;
+        if (usage & vk::VK_IMAGE_USAGE_STORAGE_BIT) != 0 {
+            match create_image_view(
+                dev,
+                fns,
+                res.image,
+                res.format,
+                vk::VK_IMAGE_VIEW_TYPE_2D,
+                0,
+                1,
+            ) {
+                Ok(view) => res.view = view,
+                Err(err) => {
+                    res.destroy(dev, fns);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(res)
+    })
+}
+
 /// Create a host-visible coherent Vulkan buffer and persistently map it.
 pub(crate) fn create_host_buffer(
     dev: vk::VkDevice,
@@ -1026,5 +1146,63 @@ fn zeroed_mem_req() -> vk::VkMemoryRequirements {
         size: 0,
         alignment: 0,
         memoryTypeBits: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_storage_import_succeeds_without_fallback() {
+        let mut seen = Vec::new();
+        let out = try_direct_then_transfer(true, |usage| -> Result<u32, VkError> {
+            seen.push(usage);
+            Ok(usage)
+        })
+        .expect("direct import succeeds");
+        assert!(out.direct_storage);
+        assert!(out.fallback_err.is_none());
+        assert_eq!(out.res, DIRECT_OUTPUT_USAGE);
+        assert_eq!(seen, vec![DIRECT_OUTPUT_USAGE]);
+    }
+
+    #[test]
+    fn direct_storage_rejection_falls_back_to_transfer_only() {
+        let mut seen = Vec::new();
+        let out = try_direct_then_transfer(true, |usage| -> Result<u32, VkError> {
+            seen.push(usage);
+            if (usage & vk::VK_IMAGE_USAGE_STORAGE_BIT) != 0 {
+                return Err(VkError::VkCall {
+                    op: "vkCreateImage(dmabuf)",
+                    code: vk::VK_ERROR_FORMAT_NOT_SUPPORTED,
+                });
+            }
+            Ok(usage)
+        })
+        .expect("fallback succeeds");
+        assert!(!out.direct_storage);
+        assert!(matches!(
+            out.fallback_err,
+            Some(VkError::VkCall {
+                code: vk::VK_ERROR_FORMAT_NOT_SUPPORTED,
+                ..
+            })
+        ));
+        assert_eq!(out.res, TRANSFER_ONLY_OUTPUT_USAGE);
+        assert_eq!(seen, vec![DIRECT_OUTPUT_USAGE, TRANSFER_ONLY_OUTPUT_USAGE]);
+    }
+
+    #[test]
+    fn non_rgba8_skips_direct_storage_attempt() {
+        let mut seen = Vec::new();
+        let out = try_direct_then_transfer(false, |usage| -> Result<u32, VkError> {
+            seen.push(usage);
+            Ok(usage)
+        })
+        .expect("transfer-only succeeds");
+        assert!(!out.direct_storage);
+        assert!(out.fallback_err.is_none());
+        assert_eq!(seen, vec![TRANSFER_ONLY_OUTPUT_USAGE]);
     }
 }

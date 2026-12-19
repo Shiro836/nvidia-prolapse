@@ -30,7 +30,7 @@ use framegen_logic::{
     },
     hud::HudController,
     ipc::WireDmabufMeta,
-    pacing::PacingState,
+    pacing::{PacingState, SM_NO_GEN_FALLBACK_THRESHOLD, SmHealthAction, SmoothMotionHealth},
 };
 use framegen_sys as vk;
 use nv_ffi::{FailFlag, Failable, guard, guard_or_abort};
@@ -39,7 +39,7 @@ use nv_rm_core::conv::usize_from_u32;
 use crate::{
     diag::{FramegenPanicLog, fg_err, fg_info},
     ipc_client::SmIpcClient,
-    os::{ProcessBound, dup_fd_cloexec, into_raw_c_fd, neg_errno},
+    os::{ProcessBound, dup_fd_cloexec, into_raw_c_fd, neg_errno, wait_sync_fd_bounded},
     vk_engine::VkEngine,
 };
 
@@ -62,6 +62,7 @@ struct FgState {
     vk_ring_synced: bool,
     sm_client: Option<SmIpcClient>,
     sm_probed_unavailable: bool,
+    sm_health: SmoothMotionHealth,
     last_time_ns: u64,
 }
 
@@ -77,6 +78,7 @@ impl FgState {
             vk_ring_synced: false,
             sm_client: None,
             sm_probed_unavailable: false,
+            sm_health: SmoothMotionHealth::new(),
             last_time_ns: 0,
         }
     }
@@ -345,6 +347,7 @@ pub unsafe extern "C" fn nv_fg_set_config(
             if mode_changed {
                 st.pacing.reset();
                 st.sm_probed_unavailable = false;
+                st.sm_health.reset();
                 if let Some(vk_eng) = &mut st.vk_engine {
                     vk_eng.reset_history();
                 }
@@ -451,6 +454,7 @@ pub unsafe extern "C" fn nv_fg_register_output_ring(
             st.ring_slots = stored;
             st.vk_ring_synced = false;
             st.sm_probed_unavailable = false;
+            st.sm_health.reset();
             // Re-register with an already-connected Smooth Motion daemon on ring change/resize.
             if let Some(mut client) = st.sm_client.take() {
                 let metas: Vec<WireDmabufMeta> = st.ring_slots.iter().map(|s| s.wire).collect();
@@ -528,6 +532,7 @@ pub unsafe extern "C" fn nv_fg_reset_history(ctx: *mut vk::nv_fg_ctx_t) -> i32 {
                 return neg_errno(libc::EIO);
             };
             st.pacing.reset();
+            st.sm_health.reset();
             if let Some(vk_eng) = &mut st.vk_engine {
                 vk_eng.reset_history();
             }
@@ -715,10 +720,11 @@ fn process_frame_inner(
             };
             let sm_res = {
                 let client = st.sm_client.as_mut().expect("sm_client ready");
-                if decision.reset_history
-                    && let Err(e) = client.reset_history()
-                {
-                    fg_err!("nvpresent-daemon reset_history failed: {e}");
+                if decision.reset_history {
+                    st.sm_health.reset();
+                    if let Err(e) = client.reset_history() {
+                        fg_err!("nvpresent-daemon reset_history failed: {e}");
+                    }
                 }
                 client.process_frame(
                     dmabuf_to_wire(in_buf),
@@ -729,72 +735,95 @@ fn process_frame_inner(
                 )
             };
             match sm_res {
-                Ok(mut reply) => {
-                    let hud_update = if hud_visible {
-                        st.hud.update_if_needed(&cfg, &st.stats, present_time_ns)
-                    } else {
-                        None
-                    };
-                    if hud_visible {
-                        let eng = st.ensure_vk_engine()?;
-                        if reply.gen_count > 0 {
-                            let wait_fd = reply.gen_fence.as_ref().map_or(-1, OwnedFd::as_raw_fd);
-                            if let Ok(new_fd) = eng.overlay_hud_on_slot(
-                                reply.gen_slot,
-                                wait_fd,
-                                hud_update.as_ref(),
-                            ) {
-                                reply.gen_fence = new_fd;
+                Ok(mut reply) => match st.sm_health.observe(reply.gen_count, explicit_sm) {
+                    SmHealthAction::FallbackToOpticalFlow => {
+                        fg_info!(
+                            "Smooth Motion produced no generated frames across {SM_NO_GEN_FALLBACK_THRESHOLD} consecutive submits; falling back to FFX Optical Flow"
+                        );
+                        if let Some(fence) = reply.real_fence.take()
+                            && !wait_sync_fd_bounded(fence.as_raw_fd(), 2000)
+                        {
+                            fg_err!(
+                                "Smooth Motion release fence timed out during fallback to FFX Optical Flow"
+                            );
+                        }
+                        st.sm_client = None;
+                        st.sm_probed_unavailable = true;
+                        st.sm_health.reset();
+                    }
+                    action @ (SmHealthAction::Continue | SmHealthAction::LogExplicitNoGenError) => {
+                        if action == SmHealthAction::LogExplicitNoGenError {
+                            fg_err!(
+                                "Smooth Motion explicitly requested but produced no generated frames across {SM_NO_GEN_FALLBACK_THRESHOLD} consecutive submits; verify RTX 40/50 GPU and NVIDIA driver Smooth Motion support"
+                            );
+                        }
+                        let hud_update = if hud_visible {
+                            st.hud.update_if_needed(&cfg, &st.stats, present_time_ns)
+                        } else {
+                            None
+                        };
+                        if hud_visible {
+                            let eng = st.ensure_vk_engine()?;
+                            if reply.gen_count > 0 {
+                                let wait_fd =
+                                    reply.gen_fence.as_ref().map_or(-1, OwnedFd::as_raw_fd);
+                                if let Ok(new_fd) = eng.overlay_hud_on_slot(
+                                    reply.gen_slot,
+                                    wait_fd,
+                                    hud_update.as_ref(),
+                                ) {
+                                    reply.gen_fence = new_fd;
+                                }
+                            }
+                            let wait_fd = reply.real_fence.as_ref().map_or(-1, OwnedFd::as_raw_fd);
+                            let second_upd = if reply.gen_count > 0 {
+                                None
+                            } else {
+                                hud_update.as_ref()
+                            };
+                            if let Ok(new_fd) =
+                                eng.overlay_hud_on_slot(reply.real_slot, wait_fd, second_upd)
+                            {
+                                reply.real_fence = new_fd;
                             }
                         }
-                        let wait_fd = reply.real_fence.as_ref().map_or(-1, OwnedFd::as_raw_fd);
-                        let second_upd = if reply.gen_count > 0 {
-                            None
-                        } else {
-                            hud_update.as_ref()
-                        };
-                        if let Ok(new_fd) =
-                            eng.overlay_hud_on_slot(reply.real_slot, wait_fd, second_upd)
-                        {
-                            reply.real_fence = new_fd;
+
+                        let mut out = init_empty_result(0, BypassReason::None);
+                        out.action = reply.action;
+                        out.gen_count = reply.gen_count.min(1);
+                        if out.gen_count > 0 {
+                            out.gen_slots[0] = reply.gen_slot;
+                            out.gen_fences[0] = reply.gen_fence.map_or(-1, into_raw_c_fd);
+                            out.gen_delays_ns = decision.gen_delays_ns;
+                            out.real_delay_ns = decision.real_delay_ns;
                         }
-                    }
+                        out.real_slot = reply.real_slot;
+                        out.real_fence = reply.real_fence.map_or(-1, into_raw_c_fd);
+                        out.bypass_reason = reply.bypass_reason;
 
-                    let mut out = init_empty_result(0, BypassReason::None);
-                    out.action = reply.action;
-                    out.gen_count = reply.gen_count.min(1);
-                    if out.gen_count > 0 {
-                        out.gen_slots[0] = reply.gen_slot;
-                        out.gen_fences[0] = reply.gen_fence.map_or(-1, into_raw_c_fd);
-                        out.gen_delays_ns = decision.gen_delays_ns;
-                        out.real_delay_ns = decision.real_delay_ns;
+                        let bypass = BypassReason::try_from(reply.bypass_reason)
+                            .unwrap_or(BypassReason::None);
+                        st.stats.real_frames = st.stats.real_frames.saturating_add(1);
+                        st.stats.generated_frames = st
+                            .stats
+                            .generated_frames
+                            .saturating_add(u64::from(out.gen_count));
+                        st.stats.real_fps = decision.real_fps;
+                        #[expect(
+                            clippy::as_conversions,
+                            clippy::cast_precision_loss,
+                            reason = "multiplier is 1 or 2, exact in f32"
+                        )]
+                        let mult_f = (out.gen_count + 1) as f32;
+                        st.stats.presented_fps = decision.real_fps * mult_f;
+                        st.stats.flow_gpu_us = reply.flow_gpu_us;
+                        st.stats.upscale_gpu_us = reply.upscale_gpu_us;
+                        st.stats.active_multiplier = out.gen_count + 1;
+                        st.stats.active_backend = BackendKind::SmoothMotion;
+                        st.stats.bypass_reason = bypass;
+                        return Ok(out);
                     }
-                    out.real_slot = reply.real_slot;
-                    out.real_fence = reply.real_fence.map_or(-1, into_raw_c_fd);
-                    out.bypass_reason = reply.bypass_reason;
-
-                    let bypass =
-                        BypassReason::try_from(reply.bypass_reason).unwrap_or(BypassReason::None);
-                    st.stats.real_frames = st.stats.real_frames.saturating_add(1);
-                    st.stats.generated_frames = st
-                        .stats
-                        .generated_frames
-                        .saturating_add(u64::from(out.gen_count));
-                    st.stats.real_fps = decision.real_fps;
-                    #[expect(
-                        clippy::as_conversions,
-                        clippy::cast_precision_loss,
-                        reason = "multiplier is 1 or 2, exact in f32"
-                    )]
-                    let mult_f = (out.gen_count + 1) as f32;
-                    st.stats.presented_fps = decision.real_fps * mult_f;
-                    st.stats.flow_gpu_us = reply.flow_gpu_us;
-                    st.stats.upscale_gpu_us = reply.upscale_gpu_us;
-                    st.stats.active_multiplier = out.gen_count + 1;
-                    st.stats.active_backend = BackendKind::SmoothMotion;
-                    st.stats.bypass_reason = bypass;
-                    return Ok(out);
-                }
+                },
                 Err(e) => {
                     st.sm_client = None;
                     if explicit_sm {

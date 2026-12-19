@@ -23,12 +23,13 @@ use nv_rm_core::conv::{const_u32_from_usize, u64_from_usize, usize_from_u32};
 use zerocopy::IntoBytes as _;
 
 use crate::{
+    diag::fg_info,
     shaders,
     vk_helpers::{
         BufferRes, FENCE_TIMEOUT_NS, ImageRes, VkError, align_up, check_vk, cmd_compute_barrier,
         cmd_copy_or_blit, cmd_image_barrier, create_compute_pipeline, create_host_buffer,
         create_image_view, create_optimal_image, create_semaphore, export_sync_fd,
-        import_dmabuf_image, import_sync_fd, read_mapped_u8, write_mapped,
+        import_dmabuf_image, import_output_dmabuf, import_sync_fd, read_mapped_u8, write_mapped,
     },
     vk_loader::{DeviceFns, InstanceFns, get_instance_proc_addr_fn},
 };
@@ -107,11 +108,19 @@ struct HudPushConstants {
     target_height: i32,
 }
 
-/// Metadata for one imported dma-buf (input cache entry or output ring slot).
+/// Metadata for one imported dma-buf (input cache entry).
 #[derive(Debug)]
 struct CachedDmabuf {
     res: ImageRes,
     last_used_seq: u64,
+}
+
+/// One imported output ring dma-buf slot, tracking whether compute shaders can write to it
+/// directly (`STORAGE_BIT`) or must stage through `WorkSet::out_stage` + copy/blit.
+#[derive(Debug)]
+struct OutputRingSlot {
+    res: ImageRes,
+    direct_storage: bool,
 }
 
 /// Static pipeline + layout set created once per `VkDevice`.
@@ -186,7 +195,7 @@ struct WorkSet {
     src_layer_views: [vk::VkImageView; 2],
     dst_array: ImageRes,
     dst_layer_views: [vk::VkImageView; 3],
-    out_stage: ImageRes,
+    out_stage: Option<ImageRes>,
 
     luma_pyr: [[ImageRes; 7]; 2],
     flow_a: [ImageRes; 7],
@@ -220,9 +229,9 @@ struct WorkSet {
     ui_mask_set: vk::VkDescriptorSet,
     ui_mask_dilate_set: vk::VkDescriptorSet,
     interp_set: vk::VkDescriptorSet,
-    sgsr_src_sets: [vk::VkDescriptorSet; 2],
-    sgsr_dst_sets: [vk::VkDescriptorSet; 3],
-    hud_set: vk::VkDescriptorSet,
+    sgsr_src_sets: Vec<[vk::VkDescriptorSet; 2]>,
+    sgsr_dst_sets: Vec<[vk::VkDescriptorSet; 3]>,
+    hud_sets: Vec<vk::VkDescriptorSet>,
 }
 
 /// One pipelined command-buffer + fence + semaphore + timestamp-query submission slot.
@@ -281,7 +290,7 @@ pub(crate) struct VkEngine {
 
     submits: Vec<SubmitSlot>,
     submit_cursor: usize,
-    output_ring: Vec<ImageRes>,
+    output_ring: Vec<OutputRingSlot>,
     output_cursor: usize,
     input_cache: HashMap<u64, CachedDmabuf>,
     input_seq: u64,
@@ -381,24 +390,58 @@ impl VkEngine {
         let get_props = inst_fns
             .get_physical_device_properties
             .ok_or(VkError::NoDevice)?;
-        let mut chosen_phys = ptr::null_mut();
-        let mut chosen_props: vk::VkPhysicalDeviceProperties = zeroed_phys_props();
+        let mut dev_props = Vec::with_capacity(devs.len());
+        let mut dev_keys = Vec::with_capacity(devs.len());
         for &d in &devs {
             let mut props = zeroed_phys_props();
             // SAFETY: `d` is a valid physical device handle.
             unsafe { get_props(d, &raw mut props) };
-            if props.vendorID == NVIDIA_VENDOR_ID {
-                chosen_phys = d;
-                chosen_props = props;
-                break;
-            }
-            if chosen_phys.is_null() {
-                chosen_phys = d;
-                chosen_props = props;
-            }
+            dev_keys.push((props.vendorID, props.deviceType));
+            dev_props.push(props);
         }
+        let chosen_idx = select_physical_device_index(&dev_keys).ok_or(VkError::NoDevice)?;
+        let chosen_phys = devs[chosen_idx];
+        let chosen_props = dev_props[chosen_idx];
         if chosen_phys.is_null() {
             return Err(VkError::NoDevice);
+        }
+
+        // Verify required Vulkan 1.0 extended storage image formats (used by FFX r8/rg16i/r32ui).
+        let get_feats = inst_fns
+            .get_physical_device_features
+            .ok_or(VkError::NoDevice)?;
+        let mut supported_feats = zeroed_phys_features();
+        // SAFETY: `chosen_phys` is a valid physical device handle and `supported_feats` is an out-struct.
+        unsafe { get_feats(chosen_phys, &raw mut supported_feats) };
+        if supported_feats.shaderStorageImageExtendedFormats == vk::VK_FALSE {
+            return Err(VkError::MissingFeature("shaderStorageImageExtendedFormats"));
+        }
+        let mut enabled_feats = zeroed_phys_features();
+        enabled_feats.shaderStorageImageExtendedFormats = vk::VK_TRUE;
+
+        // Verify Vulkan 1.1 compute subgroup quad + arithmetic operations required by FFX passes.
+        if chosen_props.apiVersion >= vk::FRAMEGEN_SYS_VK_API_VERSION_1_1
+            && let Some(get_props2) = inst_fns.get_physical_device_properties2
+        {
+            let mut subgroup_props = vk::VkPhysicalDeviceSubgroupProperties {
+                sType: vk::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+                pNext: ptr::null_mut(),
+                subgroupSize: 0,
+                supportedStages: 0,
+                supportedOperations: 0,
+                quadOperationsInAllStages: 0,
+            };
+            let mut props2 = vk::VkPhysicalDeviceProperties2 {
+                sType: vk::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                pNext: ptr::from_mut(&mut subgroup_props).cast::<c_void>(),
+                properties: zeroed_phys_props(),
+            };
+            // SAFETY: `chosen_phys` is valid and `props2` chains initialized `subgroup_props`.
+            unsafe { get_props2(chosen_phys, &raw mut props2) };
+            validate_subgroup_capabilities(
+                subgroup_props.supportedStages,
+                subgroup_props.supportedOperations,
+            )?;
         }
 
         let min_ubo_align = u32::try_from(chosen_props.limits.minUniformBufferOffsetAlignment)
@@ -498,7 +541,7 @@ impl VkEngine {
             ppEnabledLayerNames: ptr::null(),
             enabledExtensionCount: u32::try_from(dev_exts.len()).unwrap_or(0),
             ppEnabledExtensionNames: dev_exts.as_ptr(),
-            pEnabledFeatures: ptr::null(),
+            pEnabledFeatures: &raw const enabled_feats,
         };
         let create_dev = inst_fns.create_device.ok_or(VkError::NoDevice)?;
         let mut device: vk::VkDevice = ptr::null_mut();
@@ -707,9 +750,9 @@ impl VkEngine {
         self.destroy_output_ring();
         self.destroy_work_set();
 
-        let usage = vk::VK_IMAGE_USAGE_TRANSFER_DST_BIT | vk::VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        let mut logged_fallback = false;
         for s in slots {
-            let res = import_dmabuf_image(
+            let imported = import_output_dmabuf(
                 self.device,
                 &self.fns,
                 &self.mem_props,
@@ -721,9 +764,19 @@ impl VkEngine {
                 s.offset,
                 s.drm_format,
                 s.modifier,
-                usage,
             )?;
-            self.output_ring.push(res);
+            if let Some(err) = imported.fallback_err
+                && !logged_fallback
+            {
+                fg_info!(
+                    "output ring dma-buf rejected direct STORAGE_BIT import ({err}); using private OPTIMAL staging image"
+                );
+                logged_fallback = true;
+            }
+            self.output_ring.push(OutputRingSlot {
+                res: imported.res,
+                direct_storage: imported.direct_storage,
+            });
         }
         self.output_cursor = 0;
         Ok(())
@@ -747,7 +800,9 @@ impl VkEngine {
 
     /// Output ring dimensions `(width, height)`, if registered.
     pub(crate) fn output_dimensions(&self) -> Option<(u32, u32)> {
-        self.output_ring.first().map(|img| (img.width, img.height))
+        self.output_ring
+            .first()
+            .map(|slot| (slot.res.width, slot.res.height))
     }
 
     fn alloc_output_slot(&mut self) -> Result<u32, VkError> {
@@ -841,6 +896,7 @@ impl VkEngine {
             self.sampler,
             &self.pipelines,
             self.hud_tex.view,
+            &self.output_ring,
             src_w,
             src_h,
             dst_w,
@@ -1151,7 +1207,8 @@ impl VkEngine {
                 ws,
                 ws.dst_array.image,
                 u32::try_from(i).unwrap_or(0),
-                ws.sgsr_dst_sets[i],
+                ws.sgsr_dst_sets[dst_ring_idx][i],
+                ws.hud_sets[dst_ring_idx],
                 dst_ring,
                 upscale,
                 sharpness,
@@ -1161,7 +1218,8 @@ impl VkEngine {
             );
         }
 
-        let real_ring = &self.output_ring[usize_from_u32(real_slot)];
+        let real_ring_idx = usize_from_u32(real_slot);
+        let real_ring = &self.output_ring[real_ring_idx];
         emit_to_output_slot(
             &fns,
             cmd,
@@ -1169,7 +1227,8 @@ impl VkEngine {
             ws,
             ws.src_array.image,
             cur_layer,
-            ws.sgsr_src_sets[cur_slot],
+            ws.sgsr_src_sets[real_ring_idx][cur_slot],
+            ws.hud_sets[real_ring_idx],
             real_ring,
             upscale,
             sharpness,
@@ -1313,8 +1372,8 @@ impl VkEngine {
             return Err(VkError::NoOutputRing(self.output_ring.len()));
         }
         let (dst_w, dst_h) = (
-            self.output_ring[ring_idx].width,
-            self.output_ring[ring_idx].height,
+            self.output_ring[ring_idx].res.width,
+            self.output_ring[ring_idx].res.height,
         );
         self.ensure_work_set(dst_w, dst_h)?;
         let submit_idx = self.acquire_submit_slot()?;
@@ -1415,116 +1474,174 @@ impl VkEngine {
 
         let ws = self.work.as_ref().expect("work set initialized");
         let ring = &self.output_ring[ring_idx];
+        let direct =
+            ring.direct_storage && ring.res.width == ws.dst_w && ring.res.height == ws.dst_h;
 
-        // Blit ring slot -> out_stage, composite HUD, blit out_stage -> ring slot.
-        cmd_image_barrier(
-            &fns,
-            cmd,
-            ring.image,
-            vk::VK_IMAGE_LAYOUT_UNDEFINED,
-            vk::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            0,
-            vk::VK_ACCESS_TRANSFER_READ_BIT,
-            vk::VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
-            1,
-        );
-        cmd_image_barrier(
-            &fns,
-            cmd,
-            ws.out_stage.image,
-            vk::VK_IMAGE_LAYOUT_UNDEFINED,
-            vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            0,
-            vk::VK_ACCESS_TRANSFER_WRITE_BIT,
-            vk::VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
-            1,
-        );
-        cmd_copy_or_blit(
-            &fns,
-            cmd,
-            ring.image,
-            ring.format,
-            ring.width,
-            ring.height,
-            0,
-            ws.out_stage.image,
-            ws.out_stage.format,
-            ws.dst_w,
-            ws.dst_h,
-            0,
-        );
-        cmd_image_barrier(
-            &fns,
-            cmd,
-            ws.out_stage.image,
-            vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            vk::VK_IMAGE_LAYOUT_GENERAL,
-            vk::VK_ACCESS_TRANSFER_WRITE_BIT,
-            vk::VK_ACCESS_SHADER_READ_BIT | vk::VK_ACCESS_SHADER_WRITE_BIT,
-            vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
-            vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            1,
-        );
-        record_hud_dispatch(
-            &fns,
-            cmd,
-            &self.pipelines,
-            ws,
-            self.hud_cur_w,
-            self.hud_cur_h,
-        );
-        cmd_image_barrier(
-            &fns,
-            cmd,
-            ws.out_stage.image,
-            vk::VK_IMAGE_LAYOUT_GENERAL,
-            vk::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            vk::VK_ACCESS_SHADER_WRITE_BIT,
-            vk::VK_ACCESS_TRANSFER_READ_BIT,
-            vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
-            1,
-        );
-        cmd_image_barrier(
-            &fns,
-            cmd,
-            ring.image,
-            vk::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            vk::VK_ACCESS_TRANSFER_READ_BIT,
-            vk::VK_ACCESS_TRANSFER_WRITE_BIT,
-            vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
-            vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
-            1,
-        );
-        cmd_copy_or_blit(
-            &fns,
-            cmd,
-            ws.out_stage.image,
-            ws.out_stage.format,
-            ws.dst_w,
-            ws.dst_h,
-            0,
-            ring.image,
-            ring.format,
-            ring.width,
-            ring.height,
-            0,
-        );
-        cmd_image_barrier(
-            &fns,
-            cmd,
-            ring.image,
-            vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            vk::VK_IMAGE_LAYOUT_GENERAL,
-            vk::VK_ACCESS_TRANSFER_WRITE_BIT,
-            vk::VK_ACCESS_MEMORY_READ_BIT,
-            vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
-            vk::VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-            1,
-        );
+        if direct {
+            // Direct zero-copy HUD overlay straight onto the imported output dma-buf.
+            cmd_image_barrier(
+                &fns,
+                cmd,
+                ring.res.image,
+                vk::VK_IMAGE_LAYOUT_GENERAL,
+                vk::VK_IMAGE_LAYOUT_GENERAL,
+                vk::VK_ACCESS_MEMORY_WRITE_BIT,
+                vk::VK_ACCESS_SHADER_READ_BIT | vk::VK_ACCESS_SHADER_WRITE_BIT,
+                vk::VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                1,
+            );
+            record_hud_dispatch(
+                &fns,
+                cmd,
+                &self.pipelines,
+                ws.hud_sets[ring_idx],
+                ws.dst_w,
+                ws.dst_h,
+                self.hud_cur_w,
+                self.hud_cur_h,
+            );
+            cmd_image_barrier(
+                &fns,
+                cmd,
+                ring.res.image,
+                vk::VK_IMAGE_LAYOUT_GENERAL,
+                vk::VK_IMAGE_LAYOUT_GENERAL,
+                vk::VK_ACCESS_SHADER_WRITE_BIT,
+                vk::VK_ACCESS_MEMORY_READ_BIT,
+                vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                vk::VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                1,
+            );
+        } else {
+            let out_stage = ws
+                .out_stage
+                .as_ref()
+                .expect("out_stage allocated when any output ring slot lacks direct storage");
+            // Blit ring slot -> out_stage, composite HUD, blit out_stage -> ring slot.
+            cmd_image_barrier(
+                &fns,
+                cmd,
+                ring.res.image,
+                vk::VK_IMAGE_LAYOUT_GENERAL,
+                vk::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                vk::VK_ACCESS_MEMORY_WRITE_BIT,
+                vk::VK_ACCESS_TRANSFER_READ_BIT,
+                vk::VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                1,
+            );
+            cmd_image_barrier(
+                &fns,
+                cmd,
+                out_stage.image,
+                vk::VK_IMAGE_LAYOUT_UNDEFINED,
+                vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                0,
+                vk::VK_ACCESS_TRANSFER_WRITE_BIT,
+                vk::VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                1,
+            );
+            cmd_copy_or_blit(
+                &fns,
+                cmd,
+                ring.res.image,
+                ring.res.format,
+                ring.res.width,
+                ring.res.height,
+                0,
+                out_stage.image,
+                out_stage.format,
+                ws.dst_w,
+                ws.dst_h,
+                0,
+            );
+            cmd_image_barrier(
+                &fns,
+                cmd,
+                out_stage.image,
+                vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                vk::VK_IMAGE_LAYOUT_GENERAL,
+                vk::VK_ACCESS_TRANSFER_WRITE_BIT,
+                vk::VK_ACCESS_SHADER_READ_BIT | vk::VK_ACCESS_SHADER_WRITE_BIT,
+                vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                1,
+            );
+            record_hud_dispatch(
+                &fns,
+                cmd,
+                &self.pipelines,
+                ws.hud_sets[ring_idx],
+                ws.dst_w,
+                ws.dst_h,
+                self.hud_cur_w,
+                self.hud_cur_h,
+            );
+            cmd_image_barrier(
+                &fns,
+                cmd,
+                out_stage.image,
+                vk::VK_IMAGE_LAYOUT_GENERAL,
+                vk::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                vk::VK_ACCESS_SHADER_WRITE_BIT,
+                vk::VK_ACCESS_TRANSFER_READ_BIT,
+                vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                1,
+            );
+            cmd_image_barrier(
+                &fns,
+                cmd,
+                ring.res.image,
+                vk::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                vk::VK_ACCESS_TRANSFER_READ_BIT,
+                vk::VK_ACCESS_TRANSFER_WRITE_BIT,
+                vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                1,
+            );
+            cmd_copy_or_blit(
+                &fns,
+                cmd,
+                out_stage.image,
+                out_stage.format,
+                ws.dst_w,
+                ws.dst_h,
+                0,
+                ring.res.image,
+                ring.res.format,
+                ring.res.width,
+                ring.res.height,
+                0,
+            );
+            cmd_image_barrier(
+                &fns,
+                cmd,
+                out_stage.image,
+                vk::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                vk::VK_IMAGE_LAYOUT_GENERAL,
+                vk::VK_ACCESS_TRANSFER_READ_BIT,
+                vk::VK_ACCESS_SHADER_WRITE_BIT,
+                vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                1,
+            );
+            cmd_image_barrier(
+                &fns,
+                cmd,
+                ring.res.image,
+                vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                vk::VK_IMAGE_LAYOUT_GENERAL,
+                vk::VK_ACCESS_TRANSFER_WRITE_BIT,
+                vk::VK_ACCESS_MEMORY_READ_BIT,
+                vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                vk::VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                1,
+            );
+        }
 
         let end_cb = fns.end_command_buffer.ok_or(VkError::NoDevice)?;
         // SAFETY: command buffer recording finished.
@@ -1583,8 +1700,8 @@ impl VkEngine {
     }
 
     fn destroy_output_ring(&mut self) {
-        for mut img in self.output_ring.drain(..) {
-            img.destroy(self.device, &self.fns);
+        for mut slot in self.output_ring.drain(..) {
+            slot.res.destroy(self.device, &self.fns);
         }
     }
 
@@ -1666,7 +1783,9 @@ fn record_ffx_init(fns: &DeviceFns, cmd: vk::VkCommandBuffer, ws: &WorkSet) {
 
     to_general(&ws.src_array);
     to_general(&ws.dst_array);
-    to_general(&ws.out_stage);
+    if let Some(stage) = &ws.out_stage {
+        to_general(stage);
+    }
     for bank in &ws.luma_pyr {
         for img in bank {
             to_general(img);
@@ -2205,18 +2324,24 @@ fn record_ffx_flow_and_interp(
     cmd_compute_barrier(fns, cmd);
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "HUD compute dispatch target descriptor, extent, and pill rect"
+)]
 fn record_hud_dispatch(
     fns: &DeviceFns,
     cmd: vk::VkCommandBuffer,
     pipes: &Pipelines,
-    ws: &WorkSet,
+    hud_set: vk::VkDescriptorSet,
+    dst_w: u32,
+    dst_h: u32,
     pill_w: u32,
     pill_h: u32,
 ) {
     let margin_x = 16i32;
     let margin_y = 44i32;
-    let dst_width_i = i32::try_from(ws.dst_w).unwrap_or(1);
-    let dst_height_i = i32::try_from(ws.dst_h).unwrap_or(1);
+    let dst_width_i = i32::try_from(dst_w).unwrap_or(1);
+    let dst_height_i = i32::try_from(dst_h).unwrap_or(1);
     let pill_width_i = i32::try_from(pill_w).unwrap_or(1);
     let pill_height_i = i32::try_from(pill_h).unwrap_or(1);
     let pc = HudPushConstants {
@@ -2232,7 +2357,7 @@ fn record_hud_dispatch(
         unsafe { bind_p(cmd, vk::VK_PIPELINE_BIND_POINT_COMPUTE, pipes.hud_pipe) };
     }
     if let Some(bind_d) = fns.cmd_bind_descriptor_sets {
-        // SAFETY: `ws.hud_set` matches `pipes.hud_pl`.
+        // SAFETY: `hud_set` matches `pipes.hud_pl`.
         unsafe {
             bind_d(
                 cmd,
@@ -2240,7 +2365,7 @@ fn record_hud_dispatch(
                 pipes.hud_pl,
                 0,
                 1,
-                &raw const ws.hud_set,
+                &raw const hud_set,
                 0,
                 ptr::null(),
             );
@@ -2268,8 +2393,78 @@ fn record_hud_dispatch(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "SGSR 1 compute dispatch binding and push constants"
+)]
+fn record_sgsr_dispatch(
+    fns: &DeviceFns,
+    cmd: vk::VkCommandBuffer,
+    pipes: &Pipelines,
+    sgsr_set: vk::VkDescriptorSet,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    sharpness: f32,
+) {
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_precision_loss,
+        reason = "image dimensions <= 16384 fit cleanly in f32 mantissa"
+    )]
+    let (src_width_f, src_height_f) = (src_w as f32, src_h as f32);
+    let sgsr_pc = SgsrPushConstants {
+        inv_w: 1.0 / src_width_f,
+        inv_h: 1.0 / src_height_f,
+        src_w: src_width_f,
+        src_h: src_height_f,
+        dst_w,
+        dst_h,
+        edge_sharpness: sharpness,
+        pad: 0.0,
+    };
+    if let Some(bind_p) = fns.cmd_bind_pipeline {
+        // SAFETY: `sgsr_pipe` is valid.
+        unsafe { bind_p(cmd, vk::VK_PIPELINE_BIND_POINT_COMPUTE, pipes.sgsr_pipe) };
+    }
+    if let Some(bind_d) = fns.cmd_bind_descriptor_sets {
+        // SAFETY: `sgsr_set` matches `pipes.sgsr_pl`.
+        unsafe {
+            bind_d(
+                cmd,
+                vk::VK_PIPELINE_BIND_POINT_COMPUTE,
+                pipes.sgsr_pl,
+                0,
+                1,
+                &raw const sgsr_set,
+                0,
+                ptr::null(),
+            );
+        }
+    }
+    if let Some(push) = fns.cmd_push_constants {
+        let bytes = sgsr_pc.as_bytes();
+        // SAFETY: 32-byte `SgsrPushConstants`.
+        unsafe {
+            push(
+                cmd,
+                pipes.sgsr_pl,
+                vk::VK_SHADER_STAGE_COMPUTE_BIT,
+                0,
+                u32::try_from(bytes.len()).unwrap_or(32),
+                bytes.as_ptr().cast::<c_void>(),
+            );
+        }
+    }
+    if let Some(disp) = fns.cmd_dispatch {
+        // SAFETY: local_size 8x8.
+        unsafe { disp(cmd, dst_w.div_ceil(8), dst_h.div_ceil(8), 1) };
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "transfers one processed source/interpolated layer through optional SGSR 1 and HUD into an output dma-buf"
+    reason = "transfers one processed source/interpolated layer through optional SGSR 1 and HUD into an output dma-buf (zero-copy when direct_storage is active, private OPTIMAL staging otherwise)"
 )]
 fn emit_to_output_slot(
     fns: &DeviceFns,
@@ -2279,72 +2474,47 @@ fn emit_to_output_slot(
     src_image: vk::VkImage,
     src_layer: u32,
     sgsr_set: vk::VkDescriptorSet,
-    dst_ring: &ImageRes,
+    hud_set: vk::VkDescriptorSet,
+    dst_ring: &OutputRingSlot,
     upscale: UpscaleMode,
     sharpness: f32,
     draw_hud: bool,
     pill_w: u32,
     pill_h: u32,
 ) {
-    let use_stage = upscale == UpscaleMode::Sgsr1 || draw_hud;
-    if use_stage {
+    let use_compute_out = upscale == UpscaleMode::Sgsr1 || draw_hud;
+    let direct = dst_ring.direct_storage
+        && dst_ring.res.width == ws.dst_w
+        && dst_ring.res.height == ws.dst_h;
+    let layers = if src_image == ws.src_array.image {
+        2
+    } else {
+        3
+    };
+
+    if use_compute_out && direct {
+        // Fast zero-copy path: SGSR 1 and/or HUD write directly to the imported output dma-buf.
         if upscale == UpscaleMode::Sgsr1 {
-            #[expect(
-                clippy::as_conversions,
-                clippy::cast_precision_loss,
-                reason = "image dimensions <= 16384 fit cleanly in f32 mantissa"
-            )]
-            let (src_width_f, src_height_f) = (ws.src_w as f32, ws.src_h as f32);
-            let sgsr_pc = SgsrPushConstants {
-                inv_w: 1.0 / src_width_f,
-                inv_h: 1.0 / src_height_f,
-                src_w: src_width_f,
-                src_h: src_height_f,
-                dst_w: ws.dst_w,
-                dst_h: ws.dst_h,
-                edge_sharpness: sharpness,
-                pad: 0.0,
-            };
-            if let Some(bind_p) = fns.cmd_bind_pipeline {
-                // SAFETY: `sgsr_pipe` is valid.
-                unsafe { bind_p(cmd, vk::VK_PIPELINE_BIND_POINT_COMPUTE, pipes.sgsr_pipe) };
+            cmd_image_barrier(
+                fns,
+                cmd,
+                dst_ring.res.image,
+                vk::VK_IMAGE_LAYOUT_UNDEFINED,
+                vk::VK_IMAGE_LAYOUT_GENERAL,
+                0,
+                vk::VK_ACCESS_SHADER_WRITE_BIT,
+                vk::VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                1,
+            );
+            record_sgsr_dispatch(
+                fns, cmd, pipes, sgsr_set, ws.src_w, ws.src_h, ws.dst_w, ws.dst_h, sharpness,
+            );
+            if draw_hud {
+                cmd_compute_barrier(fns, cmd);
+                record_hud_dispatch(fns, cmd, pipes, hud_set, ws.dst_w, ws.dst_h, pill_w, pill_h);
             }
-            if let Some(bind_d) = fns.cmd_bind_descriptor_sets {
-                // SAFETY: `sgsr_set` matches `pipes.sgsr_pl`.
-                unsafe {
-                    bind_d(
-                        cmd,
-                        vk::VK_PIPELINE_BIND_POINT_COMPUTE,
-                        pipes.sgsr_pl,
-                        0,
-                        1,
-                        &raw const sgsr_set,
-                        0,
-                        ptr::null(),
-                    );
-                }
-            }
-            if let Some(push) = fns.cmd_push_constants {
-                let bytes = sgsr_pc.as_bytes();
-                // SAFETY: 32-byte `SgsrPushConstants`.
-                unsafe {
-                    push(
-                        cmd,
-                        pipes.sgsr_pl,
-                        vk::VK_SHADER_STAGE_COMPUTE_BIT,
-                        0,
-                        u32::try_from(bytes.len()).unwrap_or(32),
-                        bytes.as_ptr().cast::<c_void>(),
-                    );
-                }
-            }
-            if let Some(disp) = fns.cmd_dispatch {
-                // SAFETY: local_size 8x8.
-                unsafe { disp(cmd, ws.dst_w.div_ceil(8), ws.dst_h.div_ceil(8), 1) };
-            }
-            cmd_compute_barrier(fns, cmd);
         } else {
-            // Blit src_image -> out_stage so HUD can composite onto RGBA8 optimal storage image.
             cmd_image_barrier(
                 fns,
                 cmd,
@@ -2355,16 +2525,101 @@ fn emit_to_output_slot(
                 vk::VK_ACCESS_TRANSFER_READ_BIT,
                 vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
-                if src_image == ws.src_array.image {
-                    2
-                } else {
-                    3
-                },
+                layers,
             );
             cmd_image_barrier(
                 fns,
                 cmd,
-                ws.out_stage.image,
+                dst_ring.res.image,
+                vk::VK_IMAGE_LAYOUT_UNDEFINED,
+                vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                0,
+                vk::VK_ACCESS_TRANSFER_WRITE_BIT,
+                vk::VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                1,
+            );
+            cmd_copy_or_blit(
+                fns,
+                cmd,
+                src_image,
+                vk::VK_FORMAT_R8G8B8A8_UNORM,
+                ws.src_w,
+                ws.src_h,
+                src_layer,
+                dst_ring.res.image,
+                dst_ring.res.format,
+                dst_ring.res.width,
+                dst_ring.res.height,
+                0,
+            );
+            cmd_image_barrier(
+                fns,
+                cmd,
+                src_image,
+                vk::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                vk::VK_IMAGE_LAYOUT_GENERAL,
+                vk::VK_ACCESS_TRANSFER_READ_BIT,
+                vk::VK_ACCESS_SHADER_READ_BIT,
+                vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                layers,
+            );
+            cmd_image_barrier(
+                fns,
+                cmd,
+                dst_ring.res.image,
+                vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                vk::VK_IMAGE_LAYOUT_GENERAL,
+                vk::VK_ACCESS_TRANSFER_WRITE_BIT,
+                vk::VK_ACCESS_SHADER_READ_BIT | vk::VK_ACCESS_SHADER_WRITE_BIT,
+                vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                1,
+            );
+            record_hud_dispatch(fns, cmd, pipes, hud_set, ws.dst_w, ws.dst_h, pill_w, pill_h);
+        }
+        cmd_image_barrier(
+            fns,
+            cmd,
+            dst_ring.res.image,
+            vk::VK_IMAGE_LAYOUT_GENERAL,
+            vk::VK_IMAGE_LAYOUT_GENERAL,
+            vk::VK_ACCESS_SHADER_WRITE_BIT,
+            vk::VK_ACCESS_MEMORY_READ_BIT,
+            vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            vk::VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            1,
+        );
+    } else if use_compute_out {
+        // Staging fallback: compute writes into private OPTIMAL `out_stage`, then copies/blits
+        // into the transfer-only imported dma-buf right before fence signal.
+        let out_stage = ws
+            .out_stage
+            .as_ref()
+            .expect("out_stage allocated when any output ring slot lacks direct storage");
+        if upscale == UpscaleMode::Sgsr1 {
+            record_sgsr_dispatch(
+                fns, cmd, pipes, sgsr_set, ws.src_w, ws.src_h, ws.dst_w, ws.dst_h, sharpness,
+            );
+            cmd_compute_barrier(fns, cmd);
+        } else {
+            cmd_image_barrier(
+                fns,
+                cmd,
+                src_image,
+                vk::VK_IMAGE_LAYOUT_GENERAL,
+                vk::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                vk::VK_ACCESS_SHADER_WRITE_BIT,
+                vk::VK_ACCESS_TRANSFER_READ_BIT,
+                vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                layers,
+            );
+            cmd_image_barrier(
+                fns,
+                cmd,
+                out_stage.image,
                 vk::VK_IMAGE_LAYOUT_GENERAL,
                 vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 vk::VK_ACCESS_SHADER_READ_BIT | vk::VK_ACCESS_SHADER_WRITE_BIT,
@@ -2381,8 +2636,8 @@ fn emit_to_output_slot(
                 ws.src_w,
                 ws.src_h,
                 src_layer,
-                ws.out_stage.image,
-                ws.out_stage.format,
+                out_stage.image,
+                out_stage.format,
                 ws.dst_w,
                 ws.dst_h,
                 0,
@@ -2397,16 +2652,12 @@ fn emit_to_output_slot(
                 vk::VK_ACCESS_SHADER_READ_BIT,
                 vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
                 vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                if src_image == ws.src_array.image {
-                    2
-                } else {
-                    3
-                },
+                layers,
             );
             cmd_image_barrier(
                 fns,
                 cmd,
-                ws.out_stage.image,
+                out_stage.image,
                 vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 vk::VK_IMAGE_LAYOUT_GENERAL,
                 vk::VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -2418,13 +2669,13 @@ fn emit_to_output_slot(
         }
 
         if draw_hud {
-            record_hud_dispatch(fns, cmd, pipes, ws, pill_w, pill_h);
+            record_hud_dispatch(fns, cmd, pipes, hud_set, ws.dst_w, ws.dst_h, pill_w, pill_h);
         }
 
         cmd_image_barrier(
             fns,
             cmd,
-            ws.out_stage.image,
+            out_stage.image,
             vk::VK_IMAGE_LAYOUT_GENERAL,
             vk::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             vk::VK_ACCESS_SHADER_WRITE_BIT,
@@ -2436,7 +2687,7 @@ fn emit_to_output_slot(
         cmd_image_barrier(
             fns,
             cmd,
-            dst_ring.image,
+            dst_ring.res.image,
             vk::VK_IMAGE_LAYOUT_UNDEFINED,
             vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             0,
@@ -2448,21 +2699,21 @@ fn emit_to_output_slot(
         cmd_copy_or_blit(
             fns,
             cmd,
-            ws.out_stage.image,
-            ws.out_stage.format,
+            out_stage.image,
+            out_stage.format,
             ws.dst_w,
             ws.dst_h,
             0,
-            dst_ring.image,
-            dst_ring.format,
-            dst_ring.width,
-            dst_ring.height,
+            dst_ring.res.image,
+            dst_ring.res.format,
+            dst_ring.res.width,
+            dst_ring.res.height,
             0,
         );
         cmd_image_barrier(
             fns,
             cmd,
-            ws.out_stage.image,
+            out_stage.image,
             vk::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             vk::VK_IMAGE_LAYOUT_GENERAL,
             vk::VK_ACCESS_TRANSFER_READ_BIT,
@@ -2474,7 +2725,7 @@ fn emit_to_output_slot(
         cmd_image_barrier(
             fns,
             cmd,
-            dst_ring.image,
+            dst_ring.res.image,
             vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             vk::VK_IMAGE_LAYOUT_GENERAL,
             vk::VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -2485,11 +2736,6 @@ fn emit_to_output_slot(
         );
     } else {
         // Direct copy/blit from src_image (src_array or dst_array) to output ring dma-buf.
-        let layers = if src_image == ws.src_array.image {
-            2
-        } else {
-            3
-        };
         cmd_image_barrier(
             fns,
             cmd,
@@ -2505,7 +2751,7 @@ fn emit_to_output_slot(
         cmd_image_barrier(
             fns,
             cmd,
-            dst_ring.image,
+            dst_ring.res.image,
             vk::VK_IMAGE_LAYOUT_UNDEFINED,
             vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             0,
@@ -2522,10 +2768,10 @@ fn emit_to_output_slot(
             ws.src_w,
             ws.src_h,
             src_layer,
-            dst_ring.image,
-            dst_ring.format,
-            dst_ring.width,
-            dst_ring.height,
+            dst_ring.res.image,
+            dst_ring.res.format,
+            dst_ring.res.width,
+            dst_ring.res.height,
             0,
         );
         cmd_image_barrier(
@@ -2543,7 +2789,7 @@ fn emit_to_output_slot(
         cmd_image_barrier(
             fns,
             cmd,
-            dst_ring.image,
+            dst_ring.res.image,
             vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             vk::VK_IMAGE_LAYOUT_GENERAL,
             vk::VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -2848,6 +3094,7 @@ fn create_work_set(
     sampler: vk::VkSampler,
     pipes: &Pipelines,
     hud_tex_view: vk::VkImageView,
+    output_ring: &[OutputRingSlot],
     src_w: u32,
     src_h: u32,
     dst_w: u32,
@@ -2929,16 +3176,23 @@ fn create_work_set(
             1,
         )?,
     ];
-    let out_stage = create_optimal_image(
-        dev,
-        fns,
-        mem_props,
-        dst_w,
-        dst_h,
-        1,
-        vk::VK_FORMAT_R8G8B8A8_UNORM,
-        usage,
-    )?;
+    let need_out_stage = output_ring
+        .iter()
+        .any(|s| !s.direct_storage || s.res.width != dst_w || s.res.height != dst_h);
+    let out_stage = if need_out_stage {
+        Some(create_optimal_image(
+            dev,
+            fns,
+            mem_props,
+            dst_w,
+            dst_h,
+            1,
+            vk::VK_FORMAT_R8G8B8A8_UNORM,
+            usage,
+        )?)
+    } else {
+        None
+    };
 
     let luma_bank = || -> Result<[ImageRes; 7], VkError> {
         let mut v = Vec::with_capacity(7);
@@ -3117,7 +3371,8 @@ fn create_work_set(
     // SAFETY: `7 * cb_stride + 32 <= cb_size`.
     unsafe { write_mapped(&ffx_cb, usize_from_u32(7 * cb_stride), spd.as_bytes()) };
 
-    // Allocate descriptor pool large enough for all static sets.
+    // Allocate descriptor pool large enough for all static + per-output-ring sets.
+    let ring_len_u32 = u32::try_from(output_ring.len()).unwrap_or(1);
     let pool_sizes = [
         vk::VkDescriptorPoolSize {
             type_: vk::VK_DESCRIPTOR_TYPE_SAMPLER,
@@ -3129,7 +3384,7 @@ fn create_work_set(
         },
         vk::VkDescriptorPoolSize {
             type_: vk::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-            descriptorCount: 160,
+            descriptorCount: 160 + ring_len_u32 * 7,
         },
         vk::VkDescriptorPoolSize {
             type_: vk::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
@@ -3137,14 +3392,14 @@ fn create_work_set(
         },
         vk::VkDescriptorPoolSize {
             type_: vk::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            descriptorCount: 16,
+            descriptorCount: 16 + ring_len_u32 * 5,
         },
     ];
     let dpci = vk::VkDescriptorPoolCreateInfo {
         sType: vk::VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         pNext: ptr::null(),
         flags: 0,
-        maxSets: 64,
+        maxSets: 64 + ring_len_u32 * 6,
         poolSizeCount: const_u32_from_usize(pool_sizes.len()),
         pPoolSizes: pool_sizes.as_ptr(),
     };
@@ -3451,36 +3706,55 @@ fn create_work_set(
         ],
     );
 
-    let mut sgsr_src_sets: [vk::VkDescriptorSet; 2] = [vk_null(); 2];
-    for (i, out) in sgsr_src_sets.iter_mut().enumerate() {
-        let set = alloc_set(pipes.sgsr_dsl)?;
-        write_img(
-            set,
-            0,
-            vk::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            sampler,
-            src_layer_views[i],
-        );
-        write_img(set, 1, u, vk_null(), out_stage.view);
-        *out = set;
-    }
-    let mut sgsr_dst_sets: [vk::VkDescriptorSet; 3] = [vk_null(); 3];
-    for (i, out) in sgsr_dst_sets.iter_mut().enumerate() {
-        let set = alloc_set(pipes.sgsr_dsl)?;
-        write_img(
-            set,
-            0,
-            vk::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            sampler,
-            dst_layer_views[i],
-        );
-        write_img(set, 1, u, vk_null(), out_stage.view);
-        *out = set;
-    }
+    let mut sgsr_src_sets = Vec::with_capacity(output_ring.len());
+    let mut sgsr_dst_sets = Vec::with_capacity(output_ring.len());
+    let mut hud_sets = Vec::with_capacity(output_ring.len());
+    for slot in output_ring {
+        let target_view =
+            if slot.direct_storage && slot.res.width == dst_w && slot.res.height == dst_h {
+                slot.res.view
+            } else {
+                out_stage
+                    .as_ref()
+                    .expect("out_stage created for non-direct output slot")
+                    .view
+            };
 
-    let hud_set = alloc_set(pipes.hud_dsl)?;
-    write_img(hud_set, 0, u, vk_null(), hud_tex_view);
-    write_img(hud_set, 1, u, vk_null(), out_stage.view);
+        let mut src_pair: [vk::VkDescriptorSet; 2] = [vk_null(); 2];
+        for (i, out) in src_pair.iter_mut().enumerate() {
+            let set = alloc_set(pipes.sgsr_dsl)?;
+            write_img(
+                set,
+                0,
+                vk::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                sampler,
+                src_layer_views[i],
+            );
+            write_img(set, 1, u, vk_null(), target_view);
+            *out = set;
+        }
+        sgsr_src_sets.push(src_pair);
+
+        let mut dst_triple: [vk::VkDescriptorSet; 3] = [vk_null(); 3];
+        for (i, out) in dst_triple.iter_mut().enumerate() {
+            let set = alloc_set(pipes.sgsr_dsl)?;
+            write_img(
+                set,
+                0,
+                vk::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                sampler,
+                dst_layer_views[i],
+            );
+            write_img(set, 1, u, vk_null(), target_view);
+            *out = set;
+        }
+        sgsr_dst_sets.push(dst_triple);
+
+        let hud_set = alloc_set(pipes.hud_dsl)?;
+        write_img(hud_set, 0, u, vk_null(), hud_tex_view);
+        write_img(hud_set, 1, u, vk_null(), target_view);
+        hud_sets.push(hud_set);
+    }
 
     Ok(WorkSet {
         src_w,
@@ -3530,7 +3804,7 @@ fn create_work_set(
         interp_set,
         sgsr_src_sets,
         sgsr_dst_sets,
-        hud_set,
+        hud_sets,
     })
 }
 
@@ -3591,7 +3865,9 @@ fn destroy_work_set(dev: vk::VkDevice, fns: &DeviceFns, ws: &mut WorkSet) {
     }
     ws.src_array.destroy(dev, fns);
     ws.dst_array.destroy(dev, fns);
-    ws.out_stage.destroy(dev, fns);
+    if let Some(stage) = &mut ws.out_stage {
+        stage.destroy(dev, fns);
+    }
     for bank in &mut ws.luma_pyr {
         for img in bank {
             img.destroy(dev, fns);
@@ -3696,8 +3972,49 @@ fn create_submit_slot(
     })
 }
 
+fn physical_device_rank(vendor_id: u32, device_type: vk::VkPhysicalDeviceType) -> u8 {
+    let is_nv = vendor_id == NVIDIA_VENDOR_ID;
+    let is_discrete = device_type == vk::VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    match (is_nv, is_discrete) {
+        (true, true) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
+    }
+}
+
+fn select_physical_device_index(candidates: &[(u32, vk::VkPhysicalDeviceType)]) -> Option<usize> {
+    candidates
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &(vendor, dev_type))| physical_device_rank(vendor, dev_type))
+        .map(|(idx, _)| idx)
+}
+
+fn validate_subgroup_capabilities(
+    supported_stages: u32,
+    supported_operations: u32,
+) -> Result<(), VkError> {
+    let has_compute = (supported_stages & vk::VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+    let req_ops = vk::VK_SUBGROUP_FEATURE_QUAD_BIT | vk::VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    let has_ops = (supported_operations & req_ops) == req_ops;
+    if has_compute && has_ops {
+        Ok(())
+    } else {
+        Err(VkError::UnsupportedSubgroups {
+            supported_stages,
+            supported_operations,
+        })
+    }
+}
+
 fn zeroed_phys_props() -> vk::VkPhysicalDeviceProperties {
     // SAFETY: Vulkan C struct where all-zeroes is valid prior to driver write.
+    unsafe { core::mem::zeroed() }
+}
+
+fn zeroed_phys_features() -> vk::VkPhysicalDeviceFeatures {
+    // SAFETY: Vulkan C struct of `VkBool32` fields where all-zeroes is `VK_FALSE`.
     unsafe { core::mem::zeroed() }
 }
 
@@ -3714,4 +4031,71 @@ fn zeroed_qf_props() -> vk::VkQueueFamilyProperties {
 fn zeroed_mem_props() -> vk::VkPhysicalDeviceMemoryProperties {
     // SAFETY: Vulkan C struct where all-zeroes is valid prior to driver write.
     unsafe { core::mem::zeroed() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_device_selection_prefers_discrete_nvidia_then_nvidia_then_discrete() {
+        let intel_igpu = (0x8086, vk::VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        let amd_dgpu = (0x1002, vk::VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+        let nv_virt = (NVIDIA_VENDOR_ID, vk::VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU);
+        let nv_dgpu = (NVIDIA_VENDOR_ID, vk::VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+
+        assert_eq!(select_physical_device_index(&[]), None);
+        // Optimus: Intel iGPU + discrete NVIDIA -> discrete NVIDIA.
+        assert_eq!(
+            select_physical_device_index(&[intel_igpu, nv_dgpu]),
+            Some(1)
+        );
+        // Virtual/integrated NVIDIA + discrete NVIDIA -> discrete NVIDIA.
+        assert_eq!(select_physical_device_index(&[nv_virt, nv_dgpu]), Some(1));
+        // Virtual NVIDIA vs AMD discrete -> NVIDIA wins.
+        assert_eq!(select_physical_device_index(&[amd_dgpu, nv_virt]), Some(1));
+        // No NVIDIA: Intel iGPU + AMD discrete -> discrete GPU wins.
+        assert_eq!(
+            select_physical_device_index(&[intel_igpu, amd_dgpu]),
+            Some(1)
+        );
+        // Equal rank: preserves first device.
+        assert_eq!(
+            select_physical_device_index(&[
+                intel_igpu,
+                (0x1002, vk::VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+            ]),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn subgroup_validation_requires_compute_stage_and_quad_arithmetic_ops() {
+        let ok_ops = vk::VK_SUBGROUP_FEATURE_BASIC_BIT
+            | vk::VK_SUBGROUP_FEATURE_QUAD_BIT
+            | vk::VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+        assert!(validate_subgroup_capabilities(vk::VK_SHADER_STAGE_COMPUTE_BIT, ok_ops).is_ok());
+
+        // Missing compute stage.
+        assert!(matches!(
+            validate_subgroup_capabilities(vk::VK_SHADER_STAGE_FRAGMENT_BIT, ok_ops),
+            Err(VkError::UnsupportedSubgroups { .. })
+        ));
+        // Missing quad op.
+        assert!(matches!(
+            validate_subgroup_capabilities(
+                vk::VK_SHADER_STAGE_COMPUTE_BIT,
+                vk::VK_SUBGROUP_FEATURE_ARITHMETIC_BIT
+            ),
+            Err(VkError::UnsupportedSubgroups { .. })
+        ));
+        // Missing arithmetic op.
+        assert!(matches!(
+            validate_subgroup_capabilities(
+                vk::VK_SHADER_STAGE_COMPUTE_BIT,
+                vk::VK_SUBGROUP_FEATURE_QUAD_BIT
+            ),
+            Err(VkError::UnsupportedSubgroups { .. })
+        ));
+    }
 }

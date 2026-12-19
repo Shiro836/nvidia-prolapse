@@ -603,6 +603,32 @@ fn socklen_for_un(addr: &libc::sockaddr_un) -> libc::socklen_t {
     libc::socklen_t::try_from(base + path_len + 1).unwrap_or(110)
 }
 
+/// Wait up to `timeout_ms` milliseconds for a `sync_file` fd to signal (`POLLIN`), retrying `EINTR`.
+pub(crate) fn wait_sync_fd_bounded(fd: RawFd, timeout_ms: i32) -> bool {
+    if fd < 0 {
+        return true;
+    }
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `pfd` points to a valid single `pollfd` struct with a bounded timeout.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            return true;
+        }
+        if rc == 0 {
+            return false;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return false;
+        }
+    }
+}
+
 /// Convert a POSIX positive errno to its negative `i32` ABI return code.
 pub const fn neg_errno(errno: c_int) -> i32 {
     -errno

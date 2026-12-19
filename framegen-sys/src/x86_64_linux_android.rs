@@ -5285,6 +5285,12 @@ pub type PFN_vkEnumeratePhysicalDevices = ::core::option::Option<
         pPhysicalDevices: *mut VkPhysicalDevice,
     ) -> VkResult,
 >;
+pub type PFN_vkGetPhysicalDeviceFeatures = ::core::option::Option<
+    unsafe extern "C" fn(
+        physicalDevice: VkPhysicalDevice,
+        pFeatures: *mut VkPhysicalDeviceFeatures,
+    ),
+>;
 pub type PFN_vkGetPhysicalDeviceProperties = ::core::option::Option<
     unsafe extern "C" fn(
         physicalDevice: VkPhysicalDevice,
@@ -5897,6 +5903,22 @@ pub const VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_FLAG_BITS_MAX_ENUM:
     VkExternalSemaphoreHandleTypeFlagBits = 2147483647;
 pub type VkExternalSemaphoreHandleTypeFlagBits = ::core::ffi::c_uint;
 pub type VkExternalSemaphoreHandleTypeFlags = VkFlags;
+pub const VK_SUBGROUP_FEATURE_BASIC_BIT: VkSubgroupFeatureFlagBits = 1;
+pub const VK_SUBGROUP_FEATURE_VOTE_BIT: VkSubgroupFeatureFlagBits = 2;
+pub const VK_SUBGROUP_FEATURE_ARITHMETIC_BIT: VkSubgroupFeatureFlagBits = 4;
+pub const VK_SUBGROUP_FEATURE_BALLOT_BIT: VkSubgroupFeatureFlagBits = 8;
+pub const VK_SUBGROUP_FEATURE_SHUFFLE_BIT: VkSubgroupFeatureFlagBits = 16;
+pub const VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT: VkSubgroupFeatureFlagBits = 32;
+pub const VK_SUBGROUP_FEATURE_CLUSTERED_BIT: VkSubgroupFeatureFlagBits = 64;
+pub const VK_SUBGROUP_FEATURE_QUAD_BIT: VkSubgroupFeatureFlagBits = 128;
+pub const VK_SUBGROUP_FEATURE_ROTATE_BIT: VkSubgroupFeatureFlagBits = 512;
+pub const VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT: VkSubgroupFeatureFlagBits = 1024;
+pub const VK_SUBGROUP_FEATURE_PARTITIONED_BIT_NV: VkSubgroupFeatureFlagBits = 256;
+pub const VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR: VkSubgroupFeatureFlagBits = 512;
+pub const VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR: VkSubgroupFeatureFlagBits = 1024;
+pub const VK_SUBGROUP_FEATURE_FLAG_BITS_MAX_ENUM: VkSubgroupFeatureFlagBits = 2147483647;
+pub type VkSubgroupFeatureFlagBits = ::core::ffi::c_uint;
+pub type VkSubgroupFeatureFlags = VkFlags;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct VkMemoryDedicatedAllocateInfo {
@@ -6058,6 +6080,39 @@ const _: () = {
         [::core::mem::offset_of!(VkExportSemaphoreCreateInfo, pNext) - 8usize];
     ["Offset of field: VkExportSemaphoreCreateInfo::handleTypes"]
         [::core::mem::offset_of!(VkExportSemaphoreCreateInfo, handleTypes) - 16usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct VkPhysicalDeviceSubgroupProperties {
+    pub sType: VkStructureType,
+    pub pNext: *mut ::core::ffi::c_void,
+    pub subgroupSize: u32,
+    pub supportedStages: VkShaderStageFlags,
+    pub supportedOperations: VkSubgroupFeatureFlags,
+    pub quadOperationsInAllStages: VkBool32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of VkPhysicalDeviceSubgroupProperties"]
+        [::core::mem::size_of::<VkPhysicalDeviceSubgroupProperties>() - 32usize];
+    ["Alignment of VkPhysicalDeviceSubgroupProperties"]
+        [::core::mem::align_of::<VkPhysicalDeviceSubgroupProperties>() - 8usize];
+    ["Offset of field: VkPhysicalDeviceSubgroupProperties::sType"]
+        [::core::mem::offset_of!(VkPhysicalDeviceSubgroupProperties, sType) - 0usize];
+    ["Offset of field: VkPhysicalDeviceSubgroupProperties::pNext"]
+        [::core::mem::offset_of!(VkPhysicalDeviceSubgroupProperties, pNext) - 8usize];
+    ["Offset of field: VkPhysicalDeviceSubgroupProperties::subgroupSize"]
+        [::core::mem::offset_of!(VkPhysicalDeviceSubgroupProperties, subgroupSize) - 16usize];
+    ["Offset of field: VkPhysicalDeviceSubgroupProperties::supportedStages"]
+        [::core::mem::offset_of!(VkPhysicalDeviceSubgroupProperties, supportedStages) - 20usize];
+    ["Offset of field: VkPhysicalDeviceSubgroupProperties::supportedOperations"][::core::mem::offset_of!(
+        VkPhysicalDeviceSubgroupProperties,
+        supportedOperations
+    ) - 24usize];
+    ["Offset of field: VkPhysicalDeviceSubgroupProperties::quadOperationsInAllStages"][::core::mem::offset_of!(
+        VkPhysicalDeviceSubgroupProperties,
+        quadOperationsInAllStages
+    ) - 28usize];
 };
 pub type PFN_vkGetImageMemoryRequirements2 = ::core::option::Option<
     unsafe extern "C" fn(
