@@ -2213,14 +2213,15 @@ fn record_hud_dispatch(
     pill_w: u32,
     pill_h: u32,
 ) {
-    let margin = 16i32;
+    let margin_x = 16i32;
+    let margin_y = 44i32;
     let dst_width_i = i32::try_from(ws.dst_w).unwrap_or(1);
     let dst_height_i = i32::try_from(ws.dst_h).unwrap_or(1);
     let pill_width_i = i32::try_from(pill_w).unwrap_or(1);
     let pill_height_i = i32::try_from(pill_h).unwrap_or(1);
     let pc = HudPushConstants {
-        dst_x: (dst_width_i - pill_width_i - margin).max(0),
-        dst_y: margin,
+        dst_x: (dst_width_i - pill_width_i - margin_x).max(0),
+        dst_y: margin_y.min((dst_height_i - pill_height_i).max(0)),
         width: pill_width_i,
         height: pill_height_i,
         target_width: dst_width_i,

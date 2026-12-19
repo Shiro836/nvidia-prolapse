@@ -165,7 +165,12 @@ fn main() -> std::process::ExitCode {
                             // Lazily initialize Vulkan + Smooth Motion ONLY on first REGISTER_RING.
                             if engine_slot.is_none() {
                                 match SmoothMotionEngine::new() {
-                                    Ok(eng) => *engine_slot = Some(eng),
+                                    Ok(eng) => {
+                                        log_line(format_args!(
+                                            "Smooth Motion engine initialized (windowless shim VkSwapchainKHR)"
+                                        ));
+                                        *engine_slot = Some(eng);
+                                    }
                                     Err(e) => {
                                         log_line(format_args!(
                                             "Smooth Motion lazy init failed: {e}"
@@ -175,10 +180,18 @@ fn main() -> std::process::ExitCode {
                             }
                             if let Some(eng) = engine_slot.as_mut() {
                                 match eng.register_ring(&metas, &fds) {
-                                    Ok(()) => WireStatusResp {
-                                        status: 0,
-                                        sm_ready: 1,
-                                    },
+                                    Ok(()) => {
+                                        let (rw, rh) =
+                                            metas.first().map_or((0, 0), |m| (m.width, m.height));
+                                        log_line(format_args!(
+                                            "registered output ring {rw}x{rh} ({} slots)",
+                                            metas.len()
+                                        ));
+                                        WireStatusResp {
+                                            status: 0,
+                                            sm_ready: 1,
+                                        }
+                                    }
                                     Err(e) => {
                                         log_line(format_args!("register_ring failed: {e}"));
                                         WireStatusResp {

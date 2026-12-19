@@ -1050,7 +1050,7 @@ fn test_a_ffx_optical_flow_ui_mask_sgsr1_hud_and_passthrough() {
         let out_px = tvk.download_rgba(&ring[usize_from_u32(sres.real_slot)]);
         // Top-right pill region vs clean background must differ (HUD/toast rendered).
         let bg_ref = render_moving_scene(w, h, 160, false);
-        hud_diff = region_mae(&out_px, &bg_ref, w, w - 240, 16, w - 24, 52);
+        hud_diff = region_mae(&out_px, &bg_ref, w, w - 240, 44, w - 24, 80);
     }
     assert!(
         hud_diff > 5.0,
