@@ -25,7 +25,10 @@ fn main() -> std::process::ExitCode {
     use std::{
         env, fs,
         io::Write as _,
-        os::fd::{AsRawFd as _, OwnedFd},
+        os::{
+            fd::{AsRawFd as _, OwnedFd},
+            unix::fs::PermissionsExt as _,
+        },
         path::{Path, PathBuf},
         process::ExitCode,
         sync::atomic::{AtomicBool, Ordering},
@@ -363,6 +366,14 @@ fn main() -> std::process::ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // The parent runtime directory ($XDG_RUNTIME_DIR) is 0700 host-user-owned; mode 0666 lets
+    // the Android composer HAL (container UID 1000) connect even when host UID != 1000.
+    if let Err(e) = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666)) {
+        log_line(format_args!(
+            "warning: failed to chmod 0666 {}: {e}",
+            socket_path.display()
+        ));
+    }
     log_line(format_args!(
         "listening on {} (lazy GPU init; Smooth Motion lib present={})",
         socket_path.display(),

@@ -2,7 +2,8 @@
 //! Lazy Unix-socket IPC client for `nvpresent-daemon` (windowless NVIDIA Smooth Motion).
 //!
 //! Connects on first Smooth Motion / Auto request to `$NV_FRAMEGEN_SOCKET`,
-//! `$XDG_RUNTIME_DIR/waydroid-nvpresent-fg.sock`, or `/run/waydroid-nvpresent-fg.sock`.
+//! `$XDG_RUNTIME_DIR/waydroid-nvpresent-fg.sock`, or `/run/xdg/waydroid-nvpresent-fg.sock`
+//! (falling back to `/run/waydroid-nvpresent-fg.sock` when only that path exists).
 //! Tracks cached input `buffer_id`s so `dma-buf` fds are sent over `SCM_RIGHTS` only once per
 //! unique buffer.
 
@@ -82,7 +83,15 @@ impl SmIpcClient {
         {
             return PathBuf::from(xdg).join("waydroid-nvpresent-fg.sock");
         }
-        PathBuf::from("/run/waydroid-nvpresent-fg.sock")
+        let xdg_default = PathBuf::from("/run/xdg/waydroid-nvpresent-fg.sock");
+        if xdg_default.exists() {
+            return xdg_default;
+        }
+        let legacy = PathBuf::from("/run/waydroid-nvpresent-fg.sock");
+        if legacy.exists() {
+            return legacy;
+        }
+        xdg_default
     }
 
     /// Connect to `nvpresent-daemon` and complete the `HELLO` handshake.
